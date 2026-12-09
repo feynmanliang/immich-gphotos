@@ -69,6 +69,7 @@ class DeletionPolicy:
 class Settings:
     immich_url: str = ""
     quality: Quality = "original"
+    verify_originals: bool = False
     worker_threads: int = 2
     reconcile_interval: timedelta = timedelta(minutes=15)
     reconcile_page_size: int = 1000

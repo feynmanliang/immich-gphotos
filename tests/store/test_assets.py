@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
@@ -40,6 +41,15 @@ def test_upsert_then_claim_returns_the_asset(repo):
     claimed = r.claim_next(limit=5)
     assert [s.asset.immich_id for s in claimed] == ["a1"]
     assert claimed[0].state is AssetState.UPLOADING
+
+
+def test_delayed_webhook_cannot_erase_a_newer_live_photo_link(repo):
+    r, _ = repo
+    current = replace(make_asset(), live_photo_video_id="motion", immich_updated_at="2026-09-18T10:00:00Z")
+    r.upsert_pending(current, Priority.RECONCILE)
+    assert not r.upsert_pending(make_asset(), Priority.WEBHOOK)
+    assert r.get("a1").asset.live_photo_video_id == "motion"
+    assert r.get("a1").asset.immich_updated_at == current.immich_updated_at
 
 
 def test_claiming_twice_yields_nothing_the_second_time(repo):
@@ -403,25 +413,30 @@ def test_a_release_leaves_the_failure_backoff_that_replaced_a_reclaimed_bandwidt
     assert r.get("a1").next_attempt_at == backoff_deadline.isoformat()
 
 
-def test_a_database_written_before_the_bandwidth_marker_existed_gains_the_column_on_open(tmp_path):
-    """The marker column is new, and `CREATE TABLE IF NOT EXISTS` does
-    nothing to a table that already exists -- so an upgraded install would
-    otherwise keep an `asset` table without it and fail every defer. Build a
-    database from the schema as it was before the column, with a row already
-    in it, and open it through `connect`."""
+@pytest.mark.parametrize(
+    "removed_columns",
+    [
+        ("bandwidth_deferred_at",),
+        (
+            "live_photo_video_id",
+            "revision",
+            "motion_checksum",
+            "commit_started_at",
+            "verified_at",
+            "last_backfill_id",
+        ),
+    ],
+)
+def test_existing_ledger_gains_missing_columns_without_losing_rows(tmp_path, removed_columns):
     import sqlite3
 
     from immich_gphotos.store.schema import SCHEMA
 
-    legacy_schema = "\n".join(
-        line
-        for line in SCHEMA.splitlines()
-        if "bandwidth_deferred_at" not in line and not line.strip().startswith("--")
-    )
-    assert "bandwidth_deferred_at" not in legacy_schema
     path = tmp_path / "old.db"
     legacy = sqlite3.connect(path)
-    legacy.executescript(legacy_schema)
+    legacy.executescript(SCHEMA)
+    for column in removed_columns:
+        legacy.execute(f"ALTER TABLE asset DROP COLUMN {column}")
     legacy.execute(
         "INSERT INTO asset (immich_id, checksum, filename, type, immich_updated_at, visibility,"
         " state, priority, first_seen_at) VALUES ('a1', ?, 'a1.jpg', 'IMAGE', '2026-09-17T10:00:00Z',"
@@ -436,8 +451,20 @@ def test_a_database_written_before_the_bandwidth_marker_existed_gains_the_column
     r = AssetRepo(conn, clock)
 
     columns = {row[1] for row in conn.execute("PRAGMA table_info(asset)")}
-    assert "bandwidth_deferred_at" in columns
+    assert set(removed_columns) <= columns
     assert r.get("a1").state is AssetState.PENDING  # the existing row survives the upgrade
     r.claim_next(limit=1)
     r.defer_for_bandwidth("a1", clock.now() + timedelta(hours=9))
     assert r.release_bandwidth_deferrals() == 1
+
+
+def test_late_pairing_keeps_the_known_google_id_for_deletion_review(repo):
+    r, _ = repo
+    original = make_asset()
+    r.upsert_pending(original, Priority.BACKFILL)
+    r.mark_synced("a1", "existing-google-item", Outcome.ALREADY_PRESENT)
+    r.upsert_pending(replace(original, live_photo_video_id="motion"), Priority.WEBHOOK)
+    current = r.get("a1")
+    assert current.state is AssetState.PENDING
+    assert current.verified_at is None
+    assert current.media_key == "existing-google-item"

@@ -1,7 +1,7 @@
 from datetime import datetime
 from pathlib import Path
 
-from immich_gphotos.immich.protocol import AssetPage, ImmichAlbum
+from immich_gphotos.immich.protocol import AssetPage, ImmichAlbum, ImmichError
 from immich_gphotos.models import Asset
 
 
@@ -48,20 +48,37 @@ class FakeImmichClient:
         page: int = 1,
         size: int = 1000,
         with_deleted: bool = False,
+        updated_before: datetime | None = None,
     ) -> AssetPage:
         self.searches.append(
             {"updated_after": updated_after, "page": page, "size": size, "with_deleted": with_deleted}
         )
+        if updated_before is not None:
+            self.searches[-1]["updated_before"] = updated_before
         pool = [a for a in self.assets if with_deleted or not a.is_trashed]
         start = (page - 1) * size
         window = pool[start : start + size]
         has_more = len(pool) > start + size
         return AssetPage(assets=window, next_page=page + 1 if has_more else None)
 
+    def inventory_asset_ids(self) -> set[str]:
+        linked = {a.live_photo_video_id for a in self.assets if not a.is_trashed}
+        return {
+            a.immich_id
+            for a in self.assets
+            if not a.is_trashed and (a.visibility != "hidden" or a.immich_id in linked)
+        }
+
     def download_original(self, asset_id: str, dest: Path) -> None:
         self.downloads.append(asset_id)
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(self.contents.get(asset_id, b"fake-bytes"))
+
+    def get_asset(self, asset_id: str) -> Asset:
+        for asset in self.assets:
+            if asset.immich_id == asset_id:
+                return asset
+        raise ImmichError("Asset not found", 404)
 
     def asset_taken_at(self, asset_id: str) -> str | None:
         self.taken_at_calls.append(asset_id)

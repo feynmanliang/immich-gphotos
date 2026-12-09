@@ -218,6 +218,8 @@ class GpmcClient:
 
         try:
             return fn(client)
+        except GPhotosError:
+            raise
         except Exception as exc:  # noqa: BLE001 - deliberately broad, then classified
             raise GPhotosError(f"{action} failed: {exc}", classify_gpmc_error(exc)) from exc
 
@@ -225,6 +227,9 @@ class GpmcClient:
         return self._guard("hash lookup", lambda client: client.get_media_key_by_hash(checksum))
 
     def upload(self, path: Path, *, checksum: str, filename: str) -> str:
+        from immich_gphotos.gphotos.live_photos import verify_source
+
+        self._guard("source verification", lambda _: verify_source(path, checksum))
         result = self._guard(
             "upload",
             lambda client: client.upload(
@@ -238,6 +243,72 @@ class GpmcClient:
         if not result:
             raise GPhotosError("upload returned no media key", ErrorClass.UNKNOWN)
         return next(iter(result.values()))
+
+    def upload_live_photo(
+        self,
+        still: Path,
+        motion: Path,
+        *,
+        checksum: str,
+        motion_checksum: str,
+        filename: str,
+        motion_filename: str,
+        existing_key: str | None = None,
+        before_commit: Callable[[], None] | None = None,
+    ) -> str:
+        from immich_gphotos.gphotos.live_photos import upload_live_photo
+
+        return self._guard(
+            "Live Photo upload",
+            lambda client: upload_live_photo(
+                client.api,
+                still,
+                motion,
+                checksum=checksum,
+                motion_checksum=motion_checksum,
+                filename=filename,
+                motion_filename=motion_filename,
+                quality=self._quality,
+                existing_key=existing_key,
+                before_commit=before_commit,
+            ),
+        )
+
+    def verify_live_photo(
+        self,
+        media_key: str,
+        *,
+        checksum: str,
+        motion_checksum: str,
+        size: int,
+        motion_size: int,
+    ) -> bool:
+        from immich_gphotos.gphotos.live_photos import verify_live_photo
+
+        return self._guard(
+            "Live Photo verification",
+            lambda client: verify_live_photo(
+                client.api,
+                media_key,
+                checksum=checksum,
+                motion_checksum=motion_checksum,
+                size=size,
+                motion_size=motion_size,
+            ),
+        )
+
+    def verify_original(self, media_key: str, *, checksum: str, size: int) -> None:
+        from immich_gphotos.gphotos.live_photos import verify_original
+
+        self._guard(
+            "original verification",
+            lambda client: verify_original(
+                client.api,
+                media_key,
+                checksum=checksum,
+                size=size,
+            ),
+        )
 
     def create_album(self, name: str, media_keys: Sequence[str]) -> str:
         keys = list(media_keys)

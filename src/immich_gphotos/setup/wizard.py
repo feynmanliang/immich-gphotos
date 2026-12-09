@@ -10,6 +10,7 @@ CORE_PERMISSIONS = frozenset(
     {
         "asset.read",
         "asset.download",
+        "user.read",
         "album.read",
         "album.create",
         "albumAsset.create",

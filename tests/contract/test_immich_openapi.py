@@ -24,6 +24,8 @@ def spec() -> dict:
     [
         ("/server/version", "get"),
         ("/api-keys/me", "get"),
+        ("/users/me", "get"),
+        ("/download/info", "post"),
         ("/plugins/methods", "get"),
         ("/search/metadata", "post"),
         ("/assets/{id}", "get"),
@@ -45,7 +47,7 @@ def test_metadata_search_fields(spec):
     # it, and upstream marked it deprecated as of Immich v3.2.0, so pinning
     # it would fail this suite the moment Immich drops a field we never
     # depended on in the first place.
-    for field in ("updatedAfter", "page", "size", "withExif", "withDeleted"):
+    for field in ("updatedAfter", "updatedBefore", "page", "size", "withExif", "withDeleted", "withStacked"):
         assert field in props
 
 
@@ -54,6 +56,8 @@ def test_asset_response_fields_we_read(spec):
     props = spec["components"]["schemas"]["AssetResponseDto"]["properties"]
     for field in (
         "id",
+        "ownerId",
+        "livePhotoVideoId",
         "checksum",
         "originalFileName",
         "originalPath",
@@ -98,6 +102,14 @@ def test_search_response_paging_fields(spec):
     props = spec["components"]["schemas"]["SearchAssetResponseDto"]["properties"]
     assert "items" in props
     assert "nextPage" in props
+
+
+@pytest.mark.contract
+def test_owner_inventory_contains_archive_asset_ids(spec):
+    schemas = spec["components"]["schemas"]
+    assert "userId" in schemas["DownloadInfoDto"]["properties"]
+    assert "archives" in schemas["DownloadResponseDto"]["properties"]
+    assert "assetIds" in schemas["DownloadArchiveInfo"]["properties"]
 
 
 @pytest.mark.contract

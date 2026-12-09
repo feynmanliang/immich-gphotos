@@ -63,6 +63,7 @@ _QUALITIES = frozenset(get_args(Quality))
 # `stored_global`) that only the global subset is ever considered.
 _SETTINGS_KEYS = (
     "quality",
+    "verify_originals",
     "albums_enabled",
     "deletions_enabled",
     "worker_threads",
@@ -83,7 +84,7 @@ def _validated(key: str, value: object) -> object | None:
     """
     if key == "quality":
         return value if isinstance(value, str) and value in _QUALITIES else None
-    if key in ("albums_enabled", "deletions_enabled"):
+    if key in ("albums_enabled", "deletions_enabled", "verify_originals"):
         return value if isinstance(value, bool) else None
     if key == "worker_threads":
         if (

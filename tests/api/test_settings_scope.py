@@ -24,6 +24,19 @@ def test_an_account_key_is_stored_in_the_account_database(http, rig_registry):
     assert rig_registry.settings.get(SETTINGS_KEY) in (None, {})
 
 
+def test_original_verification_is_account_scoped_and_survives_rebuild(http, rig_registry):
+    from immich_gphotos.accounts.build import _merged_settings
+
+    response = http.put("/api/settings", json={"verify_originals": True})
+    assert response.status_code == 200 and response.json()["verify_originals"] is True
+    account = rig_registry.default()
+    saved = account.services.settings_repo.get(SETTINGS_KEY)
+    assert saved["verify_originals"] is True
+    assert _merged_settings("http://immich:2283", saved, None).verify_originals is True
+    assert account.services.runtime._worker._verify_originals is True
+    assert rig_registry.settings.get(SETTINGS_KEY) in (None, {})
+
+
 def test_a_global_setting_survives_a_restart_and_wins_over_an_account_copy():
     """A pre-split database (or a hand-edited account row) may still carry a
     copy of a global key -- the migration deliberately leaves it there (see

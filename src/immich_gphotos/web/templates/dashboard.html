@@ -17,6 +17,7 @@
       <div class="counter"><dt>Failed</dt><dd class="num" id="c-failed">—</dd></div>
       <div class="counter"><dt>Ineligible</dt><dd class="num" id="c-ineligible">—</dd></div>
     </dl>
+    <p id="coverage-status" aria-live="polite"></p>
     <div class="meter" id="backfill-meter" hidden>
       <div class="meter__bar"><span class="meter__fill" id="backfill-fill"></span></div>
       <p class="meter__label num" id="backfill-status">Not running</p>
@@ -103,7 +104,9 @@ document.addEventListener("DOMContentLoaded", function () {
     var status = document.getElementById("backfill-status");
     if (backfill.running) {
       meter.hidden = false;
-      status.textContent = "Resuming from page " + backfill.page;
+      status.textContent = backfill.page === "manifest"
+        ? "Cross-checking the Immich inventory"
+        : "Resuming from page " + backfill.page;
     } else {
       meter.hidden = true;
       status.textContent = "Not running";
@@ -158,6 +161,12 @@ document.addEventListener("DOMContentLoaded", function () {
 
   function render(data) {
     renderCounters(data.counts || {});
+    var coverage = data.coverage || {};
+    var gaps = (data.backfill || {}).unreadable || 0;
+    document.getElementById("coverage-status").textContent =
+      (coverage.verified_originals || 0) + " verified originals (" +
+      (coverage.verified_live_photos || 0) + " Live Photos); " +
+      (coverage.catalog_only || 0) + " catalog-only matches; " + gaps + " unreadable inventory entries.";
     renderHero(data);
     renderBackfill(data.backfill);
     renderActivity(data.events);

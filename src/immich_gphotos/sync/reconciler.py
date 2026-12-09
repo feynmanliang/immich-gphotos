@@ -69,6 +69,7 @@ class Reconciler:
                 page=page,
                 size=self._settings.reconcile_page_size,
                 with_deleted=self._settings.deletions_enabled,
+                updated_before=started,
             )
             pages += 1
             for asset in result.assets:

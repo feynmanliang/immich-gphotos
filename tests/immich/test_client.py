@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 
 import httpx
@@ -11,7 +12,9 @@ BASE = "https://immich.test"
 
 
 def client() -> HttpImmichClient:
-    return HttpImmichClient(base_url=BASE, api_key="k3y")
+    result = HttpImmichClient(base_url=BASE, api_key="k3y")
+    result._owner_id = "owner"
+    return result
 
 
 @respx.mock
@@ -69,11 +72,13 @@ def test_search_assets_maps_items_and_next_page():
                     "items": [
                         {
                             "id": "a1",
+                            "ownerId": "owner",
                             "checksum": "qvTGHdzF6KLavt4PO0gs2a6pQ00=",
                             "originalFileName": "IMG_0001.JPG",
                             "type": "IMAGE",
                             "updatedAt": "2026-09-17T10:00:00.000Z",
                             "fileCreatedAt": "2022-07-05T12:00:00.000Z",
+                            "livePhotoVideoId": "motion-1",
                             "originalPath": "/data/upload/a1.jpg",
                             "visibility": "timeline",
                             "isOffline": False,
@@ -94,6 +99,7 @@ def test_search_assets_maps_items_and_next_page():
     # `fileCreatedAt`, not `updatedAt`: this is what ends up as the uploaded
     # file's mtime and therefore as the Google Photos capture date.
     assert asset.taken_at == "2022-07-05T12:00:00.000Z"
+    assert asset.live_photo_video_id == "motion-1"
 
 
 @respx.mock
@@ -114,10 +120,15 @@ def test_search_sends_updated_after_and_paging():
             },
         )
     )
-    client().search_assets(updated_after=datetime(2026, 9, 17, 9, 0, tzinfo=UTC), page=3, size=500)
+    until = datetime(2026, 9, 17, 10, 0, tzinfo=UTC)
+    client().search_assets(
+        updated_after=datetime(2026, 9, 17, 9, 0, tzinfo=UTC), updated_before=until, page=3, size=500
+    )
     body = route.calls.last.request.read().decode()
     assert '"page": 3' in body or '"page":3' in body
     assert "2026-09-17T09:00:00" in body
+    assert json.loads(body)["updatedBefore"] == until.isoformat()
+    assert json.loads(body)["withStacked"] is True
 
 
 @respx.mock
@@ -129,10 +140,66 @@ def test_401_raises_auth_error():
 
 @respx.mock
 def test_download_original_writes_the_file(tmp_path):
-    respx.get(f"{BASE}/api/assets/a1/original").mock(return_value=httpx.Response(200, content=b"JPEGBYTES"))
+    route = respx.get(f"{BASE}/api/assets/a1/original").mock(
+        return_value=httpx.Response(200, content=b"JPEGBYTES")
+    )
     dest = tmp_path / "a1.jpg"
     client().download_original("a1", dest)
     assert dest.read_bytes() == b"JPEGBYTES"
+    assert route.calls.last.request.url.params["edited"] == "false"
+
+
+@respx.mock
+def test_inventory_is_scoped_to_the_authenticated_owner_and_includes_all_archives():
+    respx.get(f"{BASE}/api/users/me").mock(return_value=httpx.Response(200, json={"id": "owner"}))
+    route = respx.post(f"{BASE}/api/download/info").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "archives": [{"assetIds": ["still", "motion"]}, {"assetIds": ["stacked", "still"]}],
+            },
+        )
+    )
+    assert HttpImmichClient(BASE, "k3y").inventory_asset_ids() == {"still", "motion", "stacked"}
+    assert json.loads(route.calls.last.request.content) == {"userId": "owner"}
+
+
+@pytest.mark.parametrize("payload", [{}, {"archives": None}, {"archives": [{"assetIds": [None]}]}])
+@respx.mock
+def test_invalid_inventory_is_an_error_not_an_empty_library(payload):
+    respx.get(f"{BASE}/api/users/me").mock(return_value=httpx.Response(200, json={"id": "owner"}))
+    respx.post(f"{BASE}/api/download/info").mock(return_value=httpx.Response(200, json=payload))
+    with pytest.raises(ImmichError):
+        HttpImmichClient(BASE, "k3y").inventory_asset_ids()
+
+
+@respx.mock
+def test_partner_results_are_filtered_without_losing_pagination():
+    respx.post(f"{BASE}/api/search/metadata").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "assets": {"items": [{"id": "partner-asset", "ownerId": "partner"}], "nextPage": "2"},
+            },
+        )
+    )
+    page = client().search_assets(updated_after=None)
+    assert page.assets == [] and page.next_page == 2
+
+
+@respx.mock
+def test_get_asset_rejects_cross_owner_links():
+    respx.get(f"{BASE}/api/assets/partner-motion").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "partner-motion",
+                "ownerId": "partner",
+            },
+        )
+    )
+    with pytest.raises(ImmichError, match="different Immich owner"):
+        client().get_asset("partner-motion")
 
 
 @respx.mock

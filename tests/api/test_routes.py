@@ -90,6 +90,7 @@ def test_status_reports_counts_and_pause_state(rig):
     # path is active" needs a real field to render -- `Services.allow_direct`
     # defaults to True (the `rig` fixture never overrides it).
     assert body["direct_reads_enabled"] is True
+    assert body["coverage"] == {"verified_originals": 0, "catalog_only": 1, "verified_live_photos": 0}
 
 
 def test_failures_are_listed_with_their_error_class(rig):

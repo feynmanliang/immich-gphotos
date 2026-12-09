@@ -75,8 +75,11 @@ def client(tmp_path):
 
 
 def test_asset_is_parsed_from_a_base64_checksum():
-    asset = asset_from_webhook(payload(B64))
+    body = payload(B64)
+    body["data"]["asset"]["livePhotoVideoId"] = "motion-1"
+    asset = asset_from_webhook(body)
     assert asset.immich_id == "a1"
+    assert asset.live_photo_video_id == "motion-1"
     assert asset.checksum == B64
     assert asset.filename == "IMG_1.JPG"
     assert asset.size_bytes == 4096

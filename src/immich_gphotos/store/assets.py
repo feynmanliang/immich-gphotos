@@ -25,6 +25,7 @@ def _row_to_stored(row: sqlite3.Row) -> StoredAsset:
         size_bytes=row["size_bytes"],
         immich_updated_at=row["immich_updated_at"],
         taken_at=row["taken_at"],
+        live_photo_video_id=row["live_photo_video_id"],
         original_path=row["original_path"],
         visibility=row["visibility"],
         is_offline=bool(row["is_offline"]),
@@ -42,6 +43,10 @@ def _row_to_stored(row: sqlite3.Row) -> StoredAsset:
         error_class=ErrorClass(row["error_class"]) if row["error_class"] else None,
         last_error=row["last_error"],
         ineligible_reason=row["ineligible_reason"],
+        revision=row["revision"],
+        motion_checksum=row["motion_checksum"],
+        commit_started_at=row["commit_started_at"],
+        verified_at=row["verified_at"],
     )
 
 
@@ -56,31 +61,92 @@ class AssetRepo:
         # when a caller (tests, older call sites) does not wire one in.
         self._redactor = redactor if redactor is not None else Redactor(())
 
-    def upsert_pending(self, asset: Asset, priority: Priority) -> bool:
-        """Enqueue an asset. Returns False if it is already in a terminal state.
+    def upsert_pending(
+        self,
+        asset: Asset,
+        priority: Priority,
+        *,
+        scan_id: str | None = None,
+        audit: bool = False,
+    ) -> bool:
+        """Refresh source metadata and enqueue new, changed, or explicitly audited assets.
 
-        Never downgrades an existing priority: a webhook arriving for an asset the
-        backfill already queued must jump the queue, not sink into it.
-
-        Every terminal state (SYNCED, or INELIGIBLE for any reason except
-        `ALBUM_EXCLUDED_REASON`) is otherwise left exactly as found -- this
-        call never resurrects a row a previous pass decided was done or
-        permanently ineligible. `ALBUM_EXCLUDED_REASON` is the one exception:
-        album membership is mutable and re-resolved every tick (see
-        `sync.eligibility.check_eligibility`), so a row parked there is
-        reopened back to PENDING (and re-prioritized like any other
-        non-terminal row) instead of staying stuck. Without this, a webhook
-        or reconciler pass touching the row again would have no effect --
-        `claim_next` only ever claims PENDING rows -- and an asset added to
-        an allowed album after the fact would never sync.
+        A full scan audits each terminal row once. Ordinary overlapping discovery
+        preserves terminal receipts and promotes, never demotes, queued priorities.
         """
         now = self._clock.now().isoformat()
         with self._conn.lock:
+            previous = self._conn.execute(
+                "SELECT immich_updated_at FROM asset WHERE immich_id = ?", (asset.immich_id,)
+            ).fetchone()
+            if (
+                previous
+                and previous["immich_updated_at"]
+                and asset.immich_updated_at
+                and datetime.fromisoformat(asset.immich_updated_at)
+                < datetime.fromisoformat(previous["immich_updated_at"])
+            ):
+                return False
+            if audit:
+                self._conn.execute(
+                    "UPDATE asset SET state = ?, verified_at = NULL, attempts = 0, next_attempt_at = NULL,"
+                    " error_class = NULL, last_error = NULL, ineligible_reason = NULL, priority = ?"
+                    " WHERE immich_id = ? AND state IN (?,?,?)"
+                    " AND (? IS NULL OR last_backfill_id IS NOT ?)",
+                    (
+                        AssetState.PENDING.value,
+                        int(priority),
+                        asset.immich_id,
+                        AssetState.SYNCED.value,
+                        AssetState.FAILED.value,
+                        AssetState.INELIGIBLE.value,
+                        scan_id,
+                        scan_id,
+                    ),
+                )
+            self._conn.execute(
+                "UPDATE asset SET state = ?, revision = revision + 1, ineligible_reason = NULL"
+                " WHERE immich_id = ? AND state = ? AND (visibility != ? OR is_offline != ?"
+                " OR is_trashed != ?)",
+                (
+                    AssetState.PENDING.value,
+                    asset.immich_id,
+                    AssetState.INELIGIBLE.value,
+                    asset.visibility,
+                    asset.is_offline,
+                    asset.is_trashed,
+                ),
+            )
+            # A checksum or pairing change invalidates the old receipt, even after SYNCED.
+            self._conn.execute(
+                "UPDATE asset SET state = ?, revision = revision + 1,"
+                " media_key = CASE WHEN checksum != ? THEN NULL ELSE media_key END,"
+                " motion_checksum = NULL, commit_started_at = NULL, verified_at = NULL,"
+                " outcome = NULL, synced_at = NULL, attempts = 0, next_attempt_at = NULL,"
+                " error_class = NULL, last_error = NULL, ineligible_reason = NULL"
+                " WHERE immich_id = ? AND (checksum != ? OR live_photo_video_id IS NOT ?)",
+                (
+                    AssetState.PENDING.value,
+                    asset.checksum,
+                    asset.immich_id,
+                    asset.checksum,
+                    asset.live_photo_video_id,
+                ),
+            )
+            # Hidden motion assets can change without changing their parent's checksum.
+            self._conn.execute(
+                "UPDATE asset SET state = ?, revision = revision + 1,"
+                " motion_checksum = NULL, commit_started_at = NULL, verified_at = NULL,"
+                " outcome = NULL, synced_at = NULL, attempts = 0, next_attempt_at = NULL,"
+                " error_class = NULL, last_error = NULL"
+                " WHERE live_photo_video_id = ? AND motion_checksum IS NOT NULL AND motion_checksum != ?",
+                (AssetState.PENDING.value, asset.immich_id, asset.checksum),
+            )
             row = self._conn.execute(
                 "INSERT INTO asset (immich_id, checksum, filename, type, size_bytes,"
                 " immich_updated_at, taken_at, original_path, visibility, is_offline, is_trashed,"
-                " tags, state, priority, first_seen_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                " tags, state, priority, first_seen_at, live_photo_video_id, last_backfill_id)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
                 " ON CONFLICT(immich_id) DO UPDATE SET"
                 "  state = CASE"
                 "    WHEN state = ? AND ineligible_reason = ? THEN ?"
@@ -96,6 +162,13 @@ class AssetRepo:
                 "    ELSE ineligible_reason"
                 "  END,"
                 "  is_trashed = excluded.is_trashed,"
+                "  checksum = excluded.checksum,"
+                "  filename = excluded.filename,"
+                "  type = excluded.type,"
+                "  size_bytes = excluded.size_bytes,"
+                "  original_path = excluded.original_path,"
+                "  live_photo_video_id = excluded.live_photo_video_id,"
+                "  last_backfill_id = COALESCE(excluded.last_backfill_id, last_backfill_id),"
                 "  taken_at = excluded.taken_at,"
                 "  visibility = excluded.visibility,"
                 "  immich_updated_at = excluded.immich_updated_at,"
@@ -118,6 +191,8 @@ class AssetRepo:
                     AssetState.PENDING.value,
                     int(priority),
                     now,
+                    asset.live_photo_video_id,
+                    scan_id,
                     # state CASE: reopen a soft (album_excluded) ineligibility.
                     AssetState.INELIGIBLE.value,
                     ALBUM_EXCLUDED_REASON,
@@ -152,45 +227,108 @@ class AssetRepo:
             ).fetchall()
         return [_row_to_stored(r) for r in rows]
 
-    def mark_synced(self, immich_id: str, media_key: str, outcome: Outcome) -> None:
+    def mark_synced(
+        self,
+        immich_id: str,
+        media_key: str,
+        outcome: Outcome,
+        *,
+        expected_revision: int | None = None,
+        motion_checksum: str | None = None,
+        verified: bool = False,
+    ) -> bool:
         with self._conn.lock:
-            self._conn.execute(
-                "UPDATE asset SET state = ?, outcome = ?, media_key = ?, synced_at = ?,"
-                " error_class = NULL, last_error = NULL, claimed_at = NULL WHERE immich_id = ?",
-                (
-                    AssetState.SYNCED.value,
-                    outcome.value,
-                    media_key,
-                    self._clock.now().isoformat(),
-                    immich_id,
-                ),
+            return (
+                self._conn.execute(
+                    "UPDATE asset SET state = ?, outcome = ?, media_key = ?, synced_at = ?,"
+                    " motion_checksum = ?, verified_at = ?, commit_started_at = NULL,"
+                    " error_class = NULL, last_error = NULL, claimed_at = NULL WHERE immich_id = ?"
+                    " AND (? IS NULL OR revision = ?)",
+                    (
+                        AssetState.SYNCED.value,
+                        outcome.value,
+                        media_key,
+                        self._clock.now().isoformat(),
+                        motion_checksum,
+                        self._clock.now().isoformat() if verified else None,
+                        immich_id,
+                        expected_revision,
+                        expected_revision,
+                    ),
+                ).rowcount
+                == 1
             )
 
-    def mark_ineligible(self, immich_id: str, reason: str) -> None:
+    def mark_commit_started(self, stored: StoredAsset, motion_checksum: str, media_key: str | None) -> bool:
+        with self._conn.lock:
+            return (
+                self._conn.execute(
+                    "UPDATE asset SET commit_started_at = ?, motion_checksum = ?, media_key = ?"
+                    " WHERE immich_id = ? AND revision = ? AND commit_started_at IS NULL AND state = ?",
+                    (
+                        self._clock.now().isoformat(),
+                        motion_checksum,
+                        media_key,
+                        stored.asset.immich_id,
+                        stored.revision,
+                        AssetState.UPLOADING.value,
+                    ),
+                ).rowcount
+                == 1
+            )
+
+    def mark_uploaded(self, stored: StoredAsset, media_key: str) -> None:
         with self._conn.lock:
             self._conn.execute(
-                "UPDATE asset SET state = ?, ineligible_reason = ?, claimed_at = NULL WHERE immich_id = ?",
-                (AssetState.INELIGIBLE.value, reason, immich_id),
+                "UPDATE asset SET media_key = ?, commit_started_at = COALESCE(commit_started_at, ?)"
+                " WHERE immich_id = ? AND revision = ?",
+                (media_key, self._clock.now().isoformat(), stored.asset.immich_id, stored.revision),
+            )
+
+    def clear_rejected_commit(self, stored: StoredAsset) -> None:
+        with self._conn.lock:
+            self._conn.execute(
+                "UPDATE asset SET commit_started_at = NULL WHERE immich_id = ? AND revision = ?",
+                (stored.asset.immich_id, stored.revision),
+            )
+
+    def mark_ineligible(self, immich_id: str, reason: str, *, expected_revision: int | None = None) -> None:
+        with self._conn.lock:
+            self._conn.execute(
+                "UPDATE asset SET state = ?, ineligible_reason = ?, claimed_at = NULL WHERE immich_id = ?"
+                " AND (? IS NULL OR revision = ?)",
+                (AssetState.INELIGIBLE.value, reason, immich_id, expected_revision, expected_revision),
             )
 
     def mark_retry(
-        self, immich_id: str, error_class: ErrorClass, message: str, next_attempt_at: datetime
+        self,
+        immich_id: str,
+        error_class: ErrorClass,
+        message: str,
+        next_attempt_at: datetime,
+        *,
+        expected_revision: int | None = None,
     ) -> None:
         message = self._redactor.scrub(message)
         with self._conn.lock:
             self._conn.execute(
                 "UPDATE asset SET state = ?, attempts = attempts + 1, next_attempt_at = ?,"
-                " error_class = ?, last_error = ?, claimed_at = NULL WHERE immich_id = ?",
+                " error_class = ?, last_error = ?, claimed_at = NULL WHERE immich_id = ?"
+                " AND (? IS NULL OR revision = ?)",
                 (
                     AssetState.PENDING.value,
                     next_attempt_at.isoformat(),
                     error_class.value,
                     message[:500],
                     immich_id,
+                    expected_revision,
+                    expected_revision,
                 ),
             )
 
-    def requeue(self, immich_id: str, next_attempt_at: datetime) -> None:
+    def requeue(
+        self, immich_id: str, next_attempt_at: datetime, *, expected_revision: int | None = None
+    ) -> None:
         """Return a row to pending WITHOUT counting an attempt.
 
         Used when the failure belongs to the account rather than the asset, so a
@@ -198,11 +336,24 @@ class AssetRepo:
         """
         with self._conn.lock:
             self._conn.execute(
-                "UPDATE asset SET state = ?, next_attempt_at = ?, claimed_at = NULL WHERE immich_id = ?",
-                (AssetState.PENDING.value, next_attempt_at.isoformat(), immich_id),
+                "UPDATE asset SET state = ?, next_attempt_at = ?, claimed_at = NULL WHERE immich_id = ?"
+                " AND (? IS NULL OR revision = ?)",
+                (
+                    AssetState.PENDING.value,
+                    next_attempt_at.isoformat(),
+                    immich_id,
+                    expected_revision,
+                    expected_revision,
+                ),
             )
 
-    def defer_for_bandwidth(self, immich_id: str, next_attempt_at: datetime) -> None:
+    def defer_for_bandwidth(
+        self,
+        immich_id: str,
+        next_attempt_at: datetime,
+        *,
+        expected_revision: int | None = None,
+    ) -> None:
         """Requeue a row whose upload wait was too long to sleep out inline,
         marking the deadline as derived from the bandwidth cap.
 
@@ -218,12 +369,14 @@ class AssetRepo:
         with self._conn.lock:
             self._conn.execute(
                 "UPDATE asset SET state = ?, next_attempt_at = ?, bandwidth_deferred_at = ?,"
-                " claimed_at = NULL WHERE immich_id = ?",
+                " claimed_at = NULL WHERE immich_id = ? AND (? IS NULL OR revision = ?)",
                 (
                     AssetState.PENDING.value,
                     next_attempt_at.isoformat(),
                     self._clock.now().isoformat(),
                     immich_id,
+                    expected_revision,
+                    expected_revision,
                 ),
             )
 
@@ -251,13 +404,27 @@ class AssetRepo:
             )
             return cur.rowcount
 
-    def mark_failed(self, immich_id: str, error_class: ErrorClass, message: str) -> None:
+    def mark_failed(
+        self,
+        immich_id: str,
+        error_class: ErrorClass,
+        message: str,
+        *,
+        expected_revision: int | None = None,
+    ) -> None:
         message = self._redactor.scrub(message)
         with self._conn.lock:
             self._conn.execute(
                 "UPDATE asset SET state = ?, attempts = attempts + 1, error_class = ?,"
-                " last_error = ?, claimed_at = NULL WHERE immich_id = ?",
-                (AssetState.FAILED.value, error_class.value, message[:500], immich_id),
+                " last_error = ?, claimed_at = NULL WHERE immich_id = ? AND (? IS NULL OR revision = ?)",
+                (
+                    AssetState.FAILED.value,
+                    error_class.value,
+                    message[:500],
+                    immich_id,
+                    expected_revision,
+                    expected_revision,
+                ),
             )
 
     def get(self, immich_id: str) -> StoredAsset | None:
@@ -277,6 +444,37 @@ class AssetRepo:
                 (checksum,),
             ).fetchone()
         return row["media_key"] if row else None
+
+    def is_live_photo_motion(self, immich_id: str) -> bool:
+        with self._conn.lock:
+            return (
+                self._conn.execute(
+                    "SELECT 1 FROM asset WHERE live_photo_video_id = ? LIMIT 1", (immich_id,)
+                ).fetchone()
+                is not None
+            )
+
+    def inventory_ids(self, scan_id: str | None = None) -> set[str]:
+        with self._conn.lock:
+            rows = self._conn.execute(
+                "SELECT immich_id FROM asset WHERE ? IS NULL OR last_backfill_id = ?", (scan_id, scan_id)
+            ).fetchall()
+        return {row["immich_id"] for row in rows}
+
+    def coverage(self) -> dict[str, int]:
+        with self._conn.lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS synced, COUNT(verified_at) AS verified,"
+                " SUM(CASE WHEN verified_at IS NOT NULL AND live_photo_video_id IS NOT NULL"
+                " THEN 1 ELSE 0 END)"
+                " AS live_photos FROM asset WHERE state = ?",
+                (AssetState.SYNCED.value,),
+            ).fetchone()
+        return {
+            "verified_originals": row["verified"],
+            "catalog_only": row["synced"] - row["verified"],
+            "verified_live_photos": row["live_photos"] or 0,
+        }
 
     def synced_count(self) -> int:
         with self._conn.lock:
@@ -313,7 +511,8 @@ class AssetRepo:
         with self._conn.lock:
             cur = self._conn.execute(
                 "UPDATE asset SET state = ?, attempts = 0, next_attempt_at = NULL,"
-                " error_class = NULL, last_error = NULL WHERE immich_id = ? AND state = ?",
+                " error_class = NULL, last_error = NULL, commit_started_at = NULL"
+                " WHERE immich_id = ? AND state = ?",
                 (AssetState.PENDING.value, immich_id, AssetState.FAILED.value),
             )
             return cur.rowcount > 0

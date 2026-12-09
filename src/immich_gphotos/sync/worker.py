@@ -2,19 +2,21 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from contextlib import AbstractContextManager, ExitStack, nullcontext
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 from immich_gphotos.clock import Clock
 from immich_gphotos.config import Filters, RetryPolicy
-from immich_gphotos.gphotos.protocol import GooglePhotosClient, GPhotosError
+from immich_gphotos.gphotos.live_photos import verify_source
+from immich_gphotos.gphotos.protocol import CommitRejectedError, GooglePhotosClient, GPhotosError
+from immich_gphotos.immich.protocol import ImmichError
 from immich_gphotos.models import AssetState, ErrorClass, Outcome, StoredAsset
 from immich_gphotos.store.assets import AssetRepo
 from immich_gphotos.sync.backoff import next_delay, should_quarantine
-from immich_gphotos.sync.bytes import ByteResolver
+from immich_gphotos.sync.bytes import ByteResolver, contains_motion
 from immich_gphotos.sync.eligibility import check_eligibility
 from immich_gphotos.sync.throttle import TokenBucket
 
@@ -58,7 +60,7 @@ class WorkerResult:
 
 
 class Worker:
-    """Process one asset. Every step is idempotent, so re-running is always safe."""
+    """Process one queued asset, retaining ambiguous native commits for verification."""
 
     def __init__(
         self,
@@ -72,6 +74,7 @@ class Worker:
         bandwidth: TokenBucket | None = None,
         gate: AbstractContextManager[Any] | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        verify_originals: bool = False,
     ) -> None:
         self._assets = assets
         self._gphotos = gphotos
@@ -79,6 +82,7 @@ class Worker:
         self._filters = filters
         self._retry = retry
         self._clock = clock
+        self._verify_originals = verify_originals
         # Shared across every worker thread that calls this same Worker
         # instance's process() -- one bucket, not one per thread, or the cap
         # would be wrong by a factor of the pool size. None means no cap and
@@ -151,21 +155,61 @@ class Worker:
         # are exactly the paths that must keep it.
         retain_prepaid = False
         try:
-            reason = check_eligibility(asset, self._filters, album_allowlist_ids)
-            if reason is not None:
-                self._assets.mark_ineligible(asset.immich_id, reason)
-                return WorkerResult(AssetState.INELIGIBLE, reason=reason)
-
-            local_key = self._assets.media_key_for_checksum(asset.checksum)
-            if local_key:
-                self._assets.mark_synced(asset.immich_id, local_key, Outcome.ALREADY_PRESENT)
-                return WorkerResult(AssetState.SYNCED, Outcome.ALREADY_PRESENT, local_key)
-
             try:
+                if self._verify_originals or asset.live_photo_video_id:
+                    self._assets.upsert_pending(self._resolver.refresh(asset), stored.priority)
+                    current = self._assets.get(asset.immich_id)
+                    if current.revision != stored.revision:
+                        return WorkerResult(AssetState.PENDING, reason="source changed; newer version queued")
+                    asset = current.asset
+                    stored = replace(stored, asset=asset)
+                reason = check_eligibility(asset, self._filters, album_allowlist_ids)
+                if reason is None and self._assets.is_live_photo_motion(asset.immich_id):
+                    reason = "live_photo_motion"
+                if reason is not None:
+                    self._assets.mark_ineligible(asset.immich_id, reason, expected_revision=stored.revision)
+                    return WorkerResult(AssetState.INELIGIBLE, reason=reason)
+
+                if not transfer_allowed and (asset.live_photo_video_id or self._verify_originals):
+                    self._assets.requeue(
+                        asset.immich_id,
+                        self._clock.now() + WINDOW_RETRY_DELAY,
+                        expected_revision=stored.revision,
+                    )
+                    retain_prepaid = True
+                    return WorkerResult(
+                        AssetState.PENDING,
+                        reason="deferred: outside the transfer window",
+                        deferred=True,
+                    )
+                if asset.live_photo_video_id:
+                    result = self._process_live_photo(stored)
+                    retain_prepaid = result.deferred
+                    return result
+
+                # A local receipt is not proof that the item still exists in Google Photos.
                 remote_key = self._gphotos.exists(asset.checksum)
+                if remote_key is None and stored.commit_started_at:
+                    remote_key = stored.media_key
                 if remote_key:
-                    self._assets.mark_synced(asset.immich_id, remote_key, Outcome.ALREADY_PRESENT)
-                    return WorkerResult(AssetState.SYNCED, Outcome.ALREADY_PRESENT, remote_key)
+                    if self._verify_originals:
+                        resolved = self._resolver.resolve(asset)
+                        try:
+                            verify_source(resolved.path, asset.checksum)
+                            self._gphotos.verify_original(
+                                remote_key,
+                                checksum=asset.checksum,
+                                size=resolved.path.stat().st_size,
+                            )
+                        finally:
+                            self._resolver.release(resolved)
+                    outcome = Outcome.UPLOADED if stored.commit_started_at else Outcome.ALREADY_PRESENT
+                    return self._mark_synced(stored, remote_key, outcome)
+                if stored.media_key:
+                    raise GPhotosError(
+                        "Previously backed-up Google item is missing or trashed; review required",
+                        ErrorClass.ASSET_UNAVAILABLE,
+                    )
 
                 if not transfer_allowed:
                     # Neither dedup check cleared it for free -- this asset
@@ -185,7 +229,11 @@ class Worker:
                     # the call would leave a stale id in `_throttle_prepaid`
                     # for an asset with nothing in flight, so its next
                     # successful attempt would skip metering entirely.
-                    self._assets.requeue(asset.immich_id, self._clock.now() + WINDOW_RETRY_DELAY)
+                    self._assets.requeue(
+                        asset.immich_id,
+                        self._clock.now() + WINDOW_RETRY_DELAY,
+                        expected_revision=stored.revision,
+                    )
                     retain_prepaid = True
                     return WorkerResult(
                         AssetState.PENDING, reason="deferred: outside the transfer window", deferred=True
@@ -193,6 +241,8 @@ class Worker:
 
                 resolved = self._resolver.resolve(asset)
                 try:
+                    if self._verify_originals:
+                        verify_source(resolved.path, asset.checksum)
                     defer_wait = self._throttle_upload(asset.immich_id, resolved.path)
                     if defer_wait is not None:
                         # The bandwidth cap would otherwise block this thread
@@ -215,7 +265,9 @@ class Worker:
                         # change releases it (see
                         # `AssetRepo.release_bandwidth_deferrals`).
                         self._assets.defer_for_bandwidth(
-                            asset.immich_id, self._clock.now() + timedelta(seconds=defer_wait)
+                            asset.immich_id,
+                            self._clock.now() + timedelta(seconds=defer_wait),
+                            expected_revision=stored.revision,
                         )
                         retain_prepaid = True
                         return WorkerResult(
@@ -249,15 +301,23 @@ class Worker:
                         media_key = self._gphotos.upload(
                             resolved.path, checksum=asset.checksum, filename=asset.filename
                         )
+                    if self._verify_originals:
+                        self._assets.mark_uploaded(stored, media_key)
+                        self._gphotos.verify_original(
+                            media_key,
+                            checksum=asset.checksum,
+                            size=resolved.path.stat().st_size,
+                        )
                 finally:
                     self._resolver.release(resolved)
 
-                self._assets.mark_synced(asset.immich_id, media_key, Outcome.UPLOADED)
-                return WorkerResult(AssetState.SYNCED, Outcome.UPLOADED, media_key)
+                return self._mark_synced(stored, media_key, Outcome.UPLOADED)
 
             except GPhotosError as exc:
                 return self._handle_failure(stored, exc.error_class, str(exc))
             except OSError as exc:
+                return self._handle_failure(stored, ErrorClass.ASSET_UNAVAILABLE, str(exc))
+            except ImmichError as exc:
                 return self._handle_failure(stored, ErrorClass.ASSET_UNAVAILABLE, str(exc))
             except Exception as exc:  # noqa: BLE001 - never let one asset kill the worker
                 # last_error only keeps a 500-char truncated message with no traceback,
@@ -271,7 +331,119 @@ class Worker:
                 with self._throttle_prepaid_lock:
                     self._throttle_prepaid.discard(asset.immich_id)
 
-    def _throttle_upload(self, immich_id: str, path: Path) -> float | None:
+    def _mark_synced(
+        self,
+        stored: StoredAsset,
+        media_key: str,
+        outcome: Outcome,
+        *,
+        motion_checksum: str | None = None,
+    ) -> WorkerResult:
+        if not self._assets.mark_synced(
+            stored.asset.immich_id,
+            media_key,
+            outcome,
+            expected_revision=stored.revision,
+            motion_checksum=motion_checksum,
+            verified=motion_checksum is not None or self._verify_originals,
+        ):
+            return WorkerResult(
+                AssetState.PENDING, reason="source changed while processing; newer version queued"
+            )
+        return WorkerResult(AssetState.SYNCED, outcome, media_key)
+
+    def _process_live_photo(self, stored: StoredAsset) -> WorkerResult:
+        asset = stored.asset
+        motion = self._resolver.motion_asset(asset)
+        self._assets.upsert_pending(motion, stored.priority)
+        with ExitStack() as cleanup:
+            still_bytes = self._resolver.resolve(asset)
+            cleanup.callback(self._resolver.release, still_bytes)
+            motion_bytes = self._resolver.resolve(motion)
+            cleanup.callback(self._resolver.release, motion_bytes)
+            verify_source(still_bytes.path, asset.checksum)
+            verify_source(motion_bytes.path, motion.checksum)
+            embedded = contains_motion(still_bytes.path, motion_bytes.path)
+            verification = {
+                "checksum": asset.checksum,
+                "motion_checksum": motion.checksum,
+                "size": still_bytes.path.stat().st_size,
+                "motion_size": motion_bytes.path.stat().st_size,
+            }
+
+            def verify(key: str) -> bool:
+                if embedded:
+                    self._gphotos.verify_original(key, checksum=asset.checksum, size=verification["size"])
+                    return True
+                return self._gphotos.verify_live_photo(key, **verification)
+
+            key = self._gphotos.exists(asset.checksum)
+            if key is None and stored.commit_started_at:
+                key = stored.media_key
+            if key is None and stored.media_key:
+                raise GPhotosError(
+                    "Previously backed-up Google item is missing or trashed; review required",
+                    ErrorClass.ASSET_UNAVAILABLE,
+                )
+            if key and verify(key):
+                outcome = Outcome.UPLOADED if stored.commit_started_at else Outcome.ALREADY_PRESENT
+                return self._mark_synced(stored, key, outcome, motion_checksum=motion.checksum)
+            if stored.commit_started_at:
+                raise GPhotosError(
+                    "Live Photo commit outcome is pending; waiting for both original downloads",
+                    ErrorClass.TRANSIENT,
+                )
+            paths = (
+                [still_bytes.path]
+                if embedded
+                else [motion_bytes.path]
+                if key
+                else [still_bytes.path, motion_bytes.path]
+            )
+            delay = self._throttle_upload(asset.immich_id, *paths)
+            if delay is not None:
+                self._assets.defer_for_bandwidth(
+                    asset.immich_id,
+                    self._clock.now() + timedelta(seconds=delay),
+                    expected_revision=stored.revision,
+                )
+                return WorkerResult(AssetState.PENDING, reason="deferred: bandwidth cap", deferred=True)
+
+            def before_commit() -> None:
+                if not self._assets.mark_commit_started(stored, motion.checksum, key):
+                    raise GPhotosError(
+                        "Source changed or another Live Photo commit is in progress",
+                        ErrorClass.ASSET_UNAVAILABLE,
+                    )
+
+            try:
+                with self._gate if self._gate is not None else nullcontext():
+                    if embedded:
+                        key = self._gphotos.upload(
+                            still_bytes.path,
+                            checksum=asset.checksum,
+                            filename=asset.filename,
+                        )
+                    else:
+                        key = self._gphotos.upload_live_photo(
+                            still_bytes.path,
+                            motion_bytes.path,
+                            checksum=asset.checksum,
+                            motion_checksum=motion.checksum,
+                            filename=asset.filename,
+                            motion_filename=motion.filename,
+                            existing_key=key,
+                            before_commit=before_commit,
+                        )
+            except CommitRejectedError:
+                self._assets.clear_rejected_commit(stored)
+                raise
+            self._assets.mark_uploaded(stored, key)
+            if not verify(key):
+                raise GPhotosError("Live Photo original downloads are not ready yet", ErrorClass.TRANSIENT)
+            return self._mark_synced(stored, key, Outcome.UPLOADED, motion_checksum=motion.checksum)
+
+    def _throttle_upload(self, immich_id: str, path: Path, *additional: Path) -> float | None:
         """Make the caller wait its share of the configured upload bandwidth cap,
         or say how long the *asset* should wait instead, when that share is
         too long for this thread to sleep on.
@@ -308,7 +480,7 @@ class Worker:
                 self._throttle_prepaid.discard(immich_id)
                 return None
         try:
-            size = path.stat().st_size
+            size = sum(p.stat().st_size for p in (path, *additional))
         except OSError:
             # Can't size the file (already gone, races with release, ...) --
             # never let metering itself fail the upload.
@@ -326,14 +498,18 @@ class Worker:
         asset_id = stored.asset.immich_id
 
         if error_class.halts_transfer():
-            self._assets.requeue(asset_id, self._clock.now() + HALT_RETRY_DELAY)
+            self._assets.requeue(
+                asset_id, self._clock.now() + HALT_RETRY_DELAY, expected_revision=stored.revision
+            )
             return WorkerResult(AssetState.PENDING, error_class=error_class, halt=True)
 
         attempts = stored.attempts + 1
         if should_quarantine(attempts, self._retry):
-            self._assets.mark_failed(asset_id, error_class, message)
+            self._assets.mark_failed(asset_id, error_class, message, expected_revision=stored.revision)
             return WorkerResult(AssetState.FAILED, error_class=error_class, reason=message)
 
         delay = next_delay(attempts, self._retry)
-        self._assets.mark_retry(asset_id, error_class, message, self._clock.now() + delay)
+        self._assets.mark_retry(
+            asset_id, error_class, message, self._clock.now() + delay, expected_revision=stored.revision
+        )
         return WorkerResult(AssetState.PENDING, error_class=error_class, reason=message)

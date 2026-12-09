@@ -415,15 +415,15 @@ class FailingDeferRepo(AssetRepo):
         super().__init__(*args, **kwargs)
         self._fail = fail
 
-    def defer_for_bandwidth(self, immich_id, next_attempt_at):
+    def defer_for_bandwidth(self, immich_id, next_attempt_at, **kwargs):
         if self._fail == "bandwidth":
             raise sqlite3.OperationalError("database is locked")
-        super().defer_for_bandwidth(immich_id, next_attempt_at)
+        super().defer_for_bandwidth(immich_id, next_attempt_at, **kwargs)
 
-    def requeue(self, immich_id, next_attempt_at):
+    def requeue(self, immich_id, next_attempt_at, **kwargs):
         if self._fail == "window":
             raise sqlite3.OperationalError("database is locked")
-        super().requeue(immich_id, next_attempt_at)
+        super().requeue(immich_id, next_attempt_at, **kwargs)
 
 
 def _failing_defer_rig(tmp_path, fail: str):

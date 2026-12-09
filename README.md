@@ -22,7 +22,7 @@ It exists for one situation in particular: you've moved to Immich, you're happy 
 - 📸 **Every new photo, automatically.** Immich's own workflow system pushes new assets across the moment they land. No polling loop, no cron job, no export scripts.
 - ⚡ **It won't re-upload your library.** Immich stores a SHA-1 checksum of every original, and that is exactly what Google Photos deduplicates on. Before moving a single byte it asks Google "do you already have this?" For most people — whose phone was uploading to Google long before they found Immich — the answer is usually yes, and the backfill costs almost no bandwidth.
 - 🛟 **It notices what the webhook missed.** Immich's webhooks are fire-and-forget and never retried. A reconciler re-reads everything Immich changed since its last *complete* pass, so an asset created while the container was down still gets backed up. Nothing is ever known only by a webhook.
-- 🖼️ **Motion photos stay motion photos.** Immich splits the video out of a motion photo into a separate hidden asset and leaves the original JPEG untouched. This uploads that original with its motion payload intact, and skips the extracted clip — so you don't end up with stray one-second videos in your timeline.
+- 🖼️ **Live Photos keep both originals.** JPEG/MOV and HEIC/MOV pairs linked by Immich are committed as one native Google item and verified by downloading both originals. Android originals that already contain the exact extracted clip use the existing single-file upload. Linked clips are not uploaded as separate timeline videos.
 - 🗂️ **Albums come along.** Immich albums are recreated in Google Photos and kept in step, including splitting anything past Google's 20,000-item album limit.
 - 🧯 **Deletions are opt-in and hard to trigger by accident.** Off by default, behind a typed confirmation, and guarded by a limit that refuses any pass which would trash more than 10% of your library. That's the switch you'll want if you ever restore Immich from an old backup.
 - 🔑 **Credentials never go in your compose file.** You enter them once in a wizard that checks them against the real APIs before storing anything, and they're redacted everywhere they could otherwise surface — logs, events, error messages.
@@ -74,12 +74,24 @@ rather those files belonged to some other account.
 
 New photos start flowing immediately. The backfill works through your existing library in the background at a lower priority, so a photo taken today never queues behind eighteen thousand from 2014.
 
+### Backfill and verified coverage
+
+Backfill compares paginated metadata with an independent, owner-scoped Immich download manifest. It includes stacked assets and fetches metadata for IDs the search missed. Partner-library search results are filtered out. Missing or unreadable metadata remains visible as an inventory gap; a completed search is not presented as an atomic snapshot of the library.
+
+Starting backfill also enables daily manifest checks and weekly full metadata/Google audits. Weekly audits wait for the transfer backlog to drain. The existing webhook and overlapping 15-minute reconciler handle new arrivals. Discovery cursors, inventory gaps and upload receipts survive restarts; resetting backfill stops the recurring checks.
+
+Enable **Verify originals** in setup or Settings for byte-for-byte coverage of ordinary photos and videos. This reads the Immich original, checks its SHA-1, and downloads Google's original to compare size and SHA-1. It uses additional LAN and download bandwidth even for duplicates. The default remains off for compatibility: ordinary synced rows then represent catalog matches or upload receipts, not verified restores. Start another full backfill after enabling verification to audit existing receipts. Live Photos always require original-byte verification.
+
+The dashboard separates verified originals, verified Live Photos and catalog-only receipts. These are ledger counts, not a claim that every current source item has been inspected. Changed checksums or motion links invalidate earlier verification. A stale Immich checksum, conflicting remote motion, a separate existing MOV, a trashed Google candidate or a missing previously recorded Google item is held for review. No visual similarity matching is performed. Google's hash lookup hides Trash: a first backfill with no prior receipt cannot distinguish a trashed item from a never-uploaded file and may attempt an upload. Previously recorded missing items are not automatically restored.
+
+Native Live Photos use the stock **gpmc 0.9.0** authentication/session and upload primitives, with a linked commit implemented inside this application. No gpmc fork, gotohp process or image conversion is required. Storage Saver is unsupported for native pairs. An uncertain native commit retains its durable intent and is rechecked without another commit; use manual retry only after reviewing the destination. The request shape is based on gotohp's MIT-licensed implementation; see [NOTICE](NOTICE).
+
 ### The Immich API key
 
 Create it in Immich under **Account Settings → API Keys**. It needs:
 
 ```
-asset.read   asset.download   album.read   album.create   albumAsset.create
+asset.read   asset.download   user.read   album.read   album.create   albumAsset.create
 ```
 
 …plus these for real-time mode on Immich 3.0+:
@@ -137,7 +149,7 @@ Treat that string like a password — it can't be rotated easily. This service r
 | **Immich** | Validates your URL and API key against the live server, reports the version, names any missing permissions, and tells you whether real-time mode is available. |
 | **Google** | Validates `auth_data` with a lookup for a checksum no real file can have — proving the credential works without touching any of your media. |
 | **Workflow** | Registers the workflow inside Immich for you, with a generated shared secret. Nothing to build by hand. |
-| **Options** | Quality, albums, deletions, worker threads, bandwidth, and whether to start backfilling now. |
+| **Options** | Quality, original-byte verification, albums, deletions, and whether to start backfilling now. |
 
 Settings changed later take effect immediately — no restart. That includes work already queued: changing or clearing the bandwidth cap releases any uploads that were deferred to wait out the old cap, so they are re-measured against the new one instead of serving out a sentence the cap they were charged under no longer justifies.
 
@@ -174,6 +186,7 @@ Per-account encryption at rest isn't offered, and it isn't a gap the project int
 | Setting | What it does |
 |---|---|
 | **Quality** | Original quality without touching your storage quota (the default), Storage Saver, or counted against quota. |
+| **Verify originals** | Compare source bytes and Google's original downloads before counting ordinary media as verified. Off by default; Live Photos always verify both originals. |
 | **Albums** | Mirror Immich albums into Google Photos. |
 | **Deletions** | Propagate deletions to Google's trash. Off by default — see below. |
 | **Worker threads** | How many uploads run concurrently. Shared by every account — see [Multiple accounts](#multiple-accounts). |
@@ -245,7 +258,7 @@ Immich REST <──── reconciler (every 15m) ──────┤
                                                  (direct mount | API download)
 ```
 
-The asset table *is* the work queue, so there's no second store to drift out of sync with it. Workers claim rows atomically, and every step is idempotent — a crash anywhere is recovered by simply running that asset again.
+The asset table *is* the work queue, so there's no second store to drift out of sync with it. Workers claim rows atomically. Google hash lookups find existing content even with an empty local ledger; exact verification distinguishes an existing still from a complete Live Photo. Native upload intent is persisted before commit so an uncertain reply can be verified after restart without blindly committing again.
 
 ## What has actually been verified
 
@@ -258,6 +271,16 @@ Tested end to end against a real Immich 3.2.2 instance and a real Google Photos 
 - ✅ Motion photos: with real Pixel and Samsung samples, Immich extracts the video into a hidden asset, leaves the original JPEG byte-identical, and the eligibility rule uploads the still while skipping the clip.
 
 **Not verified:** whether Google renders those uploaded motion photos as motion photos. The bytes go up intact, which is what matters mechanically, but nobody has confirmed the result in a real account — so this says so rather than implying more.
+
+Additional bounded checks on December 9, 2026 used released gpmc 0.9.0 and Immich 3.4.2:
+
+- An existing Immich Live Photo was downloaded through its API and both Google originals matched exactly, without an upload.
+- Private JPEG/MOV and HEIC/MOV fixture copies produced native linked originals. An existing still-only fixture accepted its motion component while retaining the same canonical Google ID.
+- A standalone video restored byte-for-byte. Google's metadata explicitly reported Original quality and zero charged bytes for the HEIC pair, repaired pair and video.
+- An accepted HEIC commit with a deliberately lost reply recovered after reopening SQLite. Replaying the completed worker cases performed no additional uploads.
+- A QA video in Trash was rejected by verification, then restored to the same Google ID and verified again. Google's hash lookup returned no match while it was trashed.
+
+Fresh-upload fixtures used private copies through the direct-read worker path; they were not inserted into a production Immich library. This does not validate a full-library run, large videos or browser playback of Android motion photos.
 
 **Not verified:** the browser credential wizard, past the point of connecting to a device. The USB connection, device authorisation and installed-app detection are exercised; the streamed APK install, the app launch and the log capture that extracts the credential are written against the ADB library's published interfaces but have not yet been run end to end against real hardware. If it fails for you, the by-hand steps above are the fallback, and a bug report with the wizard's log panel contents is genuinely useful.
 

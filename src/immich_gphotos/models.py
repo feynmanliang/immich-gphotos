@@ -84,6 +84,7 @@ class Asset:
     # their own. Optional: a webhook payload or an Immich version that omits
     # the field simply leaves the upload undated, as before.
     taken_at: str | None = None
+    live_photo_video_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -100,3 +101,7 @@ class StoredAsset:
     error_class: ErrorClass | None
     last_error: str | None
     ineligible_reason: str | None
+    revision: int = 0
+    motion_checksum: str | None = None
+    commit_started_at: str | None = None
+    verified_at: str | None = None

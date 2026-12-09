@@ -76,6 +76,7 @@ class BackgroundLoops:
         self._safely("tick", self._runtime.tick)
 
         if self._next_reconcile is None or now >= self._next_reconcile:
+            self._safely("periodic inventory", self._backfill.start_if_due, now)
             self._safely("reconcile", self._reconciler.run_once)
             if self._assets is not None:
                 self._safely(

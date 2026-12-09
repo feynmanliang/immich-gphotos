@@ -136,9 +136,10 @@ def build_runtime_graph(
         clock,
         bandwidth=bandwidth,
         gate=gate,
+        verify_originals=settings.verify_originals,
     )
     runtime = Runtime(assets, worker, settings, clock, events, immich=immich)
-    backfill = BackfillJob(immich, assets, cursors, settings)
+    backfill = BackfillJob(immich, assets, cursors, settings, clock)
     loops = BackgroundLoops(
         runtime=runtime,
         reconciler=Reconciler(immich, assets, cursors, settings, clock),

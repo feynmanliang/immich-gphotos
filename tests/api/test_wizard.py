@@ -229,12 +229,13 @@ def test_options_step_persists_settings_and_can_start_backfill(rig):
     http, services, _ = rig
     response = http.post(
         "/api/wizard/options",
-        json={"quality": "saver", "albums_enabled": False, "start_backfill": True},
+        json={"quality": "saver", "albums_enabled": False, "verify_originals": True, "start_backfill": True},
     )
     assert response.status_code == 200
     assert response.json()["backfill_started"] is True
     assert services.settings.quality == "saver"
     assert services.settings.albums_enabled is False
+    assert services.settings.verify_originals is True
     assert services.backfill.is_running() is True
 
 

@@ -1,14 +1,28 @@
 import logging
+import mmap
 import os
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from immich_gphotos.immich.protocol import ImmichClient
+from immich_gphotos.immich.protocol import ImmichClient, ImmichError
 from immich_gphotos.models import Asset
 
 logger = logging.getLogger(__name__)
+
+
+def contains_motion(still: Path, motion: Path) -> bool:
+    """An extracted Android clip may already exist verbatim inside its original photo."""
+    if not motion.stat().st_size or still.stat().st_size < motion.stat().st_size:
+        return False
+    with (
+        still.open("rb") as image,
+        motion.open("rb") as video,
+        mmap.mmap(image.fileno(), 0, access=mmap.ACCESS_READ) as image_bytes,
+        mmap.mmap(video.fileno(), 0, access=mmap.ACCESS_READ) as video_bytes,
+    ):
+        return image_bytes.find(video_bytes) >= 0
 
 
 def _stamp_capture_date(path: Path, taken_at: str | None) -> None:
@@ -74,6 +88,26 @@ class ByteResolver:
         # right mtime and its library is mounted read-only.
         _stamp_capture_date(dest, asset.taken_at or self._lookup_taken_at(asset))
         return ResolvedBytes(path=dest, temporary=True)
+
+    def motion_asset(self, asset: Asset) -> Asset:
+        if not asset.live_photo_video_id or asset.live_photo_video_id == asset.immich_id:
+            raise ImmichError("Live Photo has no valid linked motion asset")
+        motion = self._immich.get_asset(asset.live_photo_video_id)
+        if (
+            motion.immich_id != asset.live_photo_video_id
+            or motion.type != "VIDEO"
+            or motion.is_offline
+            or motion.is_trashed
+            or motion.visibility == "locked"
+        ):
+            raise ImmichError("Linked Live Photo motion asset is unavailable")
+        return motion
+
+    def refresh(self, asset: Asset) -> Asset:
+        current = self._immich.get_asset(asset.immich_id)
+        if current.immich_id != asset.immich_id:
+            raise ImmichError("Immich returned metadata for a different asset")
+        return current
 
     def _lookup_taken_at(self, asset: Asset) -> str | None:
         """Ask Immich for a capture date the stored row does not have.

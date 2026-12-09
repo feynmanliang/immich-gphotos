@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 from typing import Any
 
@@ -46,6 +47,7 @@ DELETIONS_ENABLE_PHRASE = "ENABLE DELETIONS"
 
 class SettingsPatch(BaseModel):
     quality: Quality | None = None
+    verify_originals: bool | None = None
     albums_enabled: bool | None = None
     deletions_enabled: bool | None = None
     confirm_deletions: str | None = None
@@ -104,8 +106,15 @@ def status_snapshot(services: Services) -> dict[str, Any]:
     backfill_page = services.cursors.get(BACKFILL_CURSOR)
     return {
         "counts": services.assets.counts_by_state(),
+        "coverage": services.assets.coverage(),
         "paused_reason": getattr(services.runtime, "paused_reason", None),
-        "backfill": {"running": backfill_page is not None, "page": backfill_page},
+        "backfill": {
+            "running": backfill_page is not None,
+            "page": backfill_page,
+            "unreadable": len(json.loads(services.cursors.get("backfill_errors") or "{}")),
+            "last_full_audit": services.cursors.get("backfill_completed_at"),
+            "last_inventory_check": services.cursors.get("manifest_completed_at"),
+        },
         "window_open": transfer_allowed(services.clock.now(), services.settings.window),
         # Whether the fast, no-copy read path is enabled at all
         # (`IGP_ALLOW_DIRECT_READS`) -- not a live per-asset signal. Whether
@@ -162,6 +171,7 @@ def _settings_view(services: Services) -> dict:
     """
     return {
         "quality": services.settings.quality,
+        "verify_originals": services.settings.verify_originals,
         "albums_enabled": services.settings.albums_enabled,
         "deletions_enabled": services.settings.deletions_enabled,
         "worker_threads": services.settings.worker_threads,

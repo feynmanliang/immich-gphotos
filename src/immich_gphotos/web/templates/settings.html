@@ -15,6 +15,12 @@
       </select>
     </label>
     <label class="field">
+      <span class="field__label">Verify originals</span>
+      <input type="checkbox" name="verify_originals" class="switch">
+      <span class="field__hint">Read and compare originals from both Immich and Google, including existing
+        matches. Uses download bandwidth. Live Photos always verify both components.</span>
+    </label>
+    <label class="field">
       <span class="field__label">Sync albums</span>
       <input type="checkbox" name="albums_enabled" class="switch">
     </label>
@@ -86,6 +92,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const s = await response.json();
       form.quality.value = s.quality;
       form.albums_enabled.checked = s.albums_enabled;
+      form.verify_originals.checked = s.verify_originals;
       form.deletions_enabled.checked = s.deletions_enabled;
       deletionsEnabledAtLoad = s.deletions_enabled;
       confirmedPhrase = null;
@@ -134,6 +141,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const body = {
         quality: form.quality.value,
         albums_enabled: form.albums_enabled.checked,
+        verify_originals: form.verify_originals.checked,
         deletions_enabled: form.deletions_enabled.checked,
         worker_threads: Number(form.worker_threads.value),
         bandwidth_bytes_per_second: form.bandwidth_bytes_per_second.value

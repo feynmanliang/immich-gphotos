@@ -27,6 +27,7 @@ def _to_asset(item: dict[str, Any]) -> Asset:
         size_bytes=exif.get("fileSizeInByte"),
         immich_updated_at=item.get("updatedAt", ""),
         taken_at=item.get("fileCreatedAt"),
+        live_photo_video_id=item.get("livePhotoVideoId"),
         original_path=item.get("originalPath"),
         visibility=item.get("visibility", "timeline"),
         is_offline=bool(item.get("isOffline", False)),
@@ -37,6 +38,7 @@ def _to_asset(item: dict[str, Any]) -> Asset:
 
 class HttpImmichClient:
     def __init__(self, base_url: str, api_key: str, timeout: float = 60.0) -> None:
+        self._owner_id: str | None = None
         self._client = httpx.Client(
             base_url=base_url.rstrip("/") + "/api",
             headers={"x-api-key": api_key, "Accept": "application/json"},
@@ -71,6 +73,14 @@ class HttpImmichClient:
         data = self._request("GET", "/plugins/methods").json()
         return {m["key"] for m in data if "key" in m}
 
+    def _owner(self) -> str:
+        if self._owner_id is None:
+            owner = self._request("GET", "/users/me").json().get("id")
+            if not isinstance(owner, str) or not owner:
+                raise ImmichError("Immich did not identify the API key's owner")
+            self._owner_id = owner
+        return self._owner_id
+
     def search_assets(
         self,
         *,
@@ -78,20 +88,41 @@ class HttpImmichClient:
         page: int = 1,
         size: int = 1000,
         with_deleted: bool = False,
+        updated_before: datetime | None = None,
     ) -> AssetPage:
         # withExif is on because the size filter needs fileSizeInByte, which is
         # only populated when EXIF is joined.
-        body: dict[str, Any] = {"page": page, "size": size, "withExif": True}
+        body: dict[str, Any] = {"page": page, "size": size, "withExif": True, "withStacked": True}
         if updated_after is not None:
             body["updatedAfter"] = updated_after.isoformat()
+        if updated_before is not None:
+            body["updatedBefore"] = updated_before.isoformat()
         if with_deleted:
             body["withDeleted"] = True
         data = self._request("POST", "/search/metadata", json=body).json()["assets"]
         next_page = data.get("nextPage")
+        items = data.get("items", [])
+        if any(not item.get("ownerId") for item in items):
+            raise ImmichError("Immich asset metadata did not identify its owner")
+        owner = self._owner()
         return AssetPage(
-            assets=[_to_asset(i) for i in data.get("items", [])],
+            # Search includes timeline-enabled partners even without an album filter.
+            assets=[_to_asset(i) for i in items if i["ownerId"] == owner],
             next_page=int(next_page) if next_page else None,
         )
+
+    def inventory_asset_ids(self) -> set[str]:
+        data = self._request("POST", "/download/info", json={"userId": self._owner()}).json()
+        archives = data.get("archives")
+        if not isinstance(archives, list):
+            raise ImmichError("Immich returned an invalid download-info inventory")
+        ids: set[str] = set()
+        for archive in archives:
+            items = archive.get("assetIds") if isinstance(archive, dict) else None
+            if not isinstance(items, list) or any(not isinstance(i, str) or not i for i in items):
+                raise ImmichError("Immich returned invalid inventory asset IDs")
+            ids.update(items)
+        return ids
 
     def download_original(self, asset_id: str, dest: Path) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -103,7 +134,9 @@ class HttpImmichClient:
         # recorded as "already present" forever.
         tmp = dest.with_suffix(dest.suffix + ".part")
         try:
-            with self._client.stream("GET", f"/assets/{asset_id}/original") as response:
+            with self._client.stream(
+                "GET", f"/assets/{asset_id}/original", params={"edited": "false"}
+            ) as response:
                 if response.status_code in (401, 403):
                     raise ImmichAuthError("Immich rejected the API key", response.status_code)
                 if response.status_code >= 400:
@@ -120,6 +153,12 @@ class HttpImmichClient:
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
+
+    def get_asset(self, asset_id: str) -> Asset:
+        item = self._request("GET", f"/assets/{asset_id}").json()
+        if item.get("ownerId") != self._owner():
+            raise ImmichError("Asset belongs to a different Immich owner", 403)
+        return _to_asset(item)
 
     def asset_taken_at(self, asset_id: str) -> str | None:
         """One asset's capture date (`fileCreatedAt`), or None if it has none.

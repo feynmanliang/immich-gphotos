@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS asset (
   size_bytes        INTEGER,
   immich_updated_at TEXT NOT NULL,
   taken_at          TEXT,
+  live_photo_video_id TEXT,
   original_path     TEXT,
   visibility        TEXT NOT NULL,
   is_offline        INTEGER NOT NULL DEFAULT 0,
@@ -32,7 +33,12 @@ CREATE TABLE IF NOT EXISTS asset (
   last_error        TEXT,
   ineligible_reason TEXT,
   first_seen_at     TEXT NOT NULL,
-  synced_at         TEXT
+  synced_at         TEXT,
+  revision          INTEGER NOT NULL DEFAULT 0,
+  motion_checksum   TEXT,
+  commit_started_at TEXT,
+  verified_at       TEXT,
+  last_backfill_id  TEXT
 );
 CREATE INDEX IF NOT EXISTS asset_queue ON asset(state, priority, next_attempt_at);
 CREATE INDEX IF NOT EXISTS asset_checksum ON asset(checksum);
@@ -71,6 +77,12 @@ CREATE TABLE IF NOT EXISTS event (
 COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("asset", "bandwidth_deferred_at", "ALTER TABLE asset ADD COLUMN bandwidth_deferred_at TEXT"),
     ("asset", "taken_at", "ALTER TABLE asset ADD COLUMN taken_at TEXT"),
+    ("asset", "live_photo_video_id", "ALTER TABLE asset ADD COLUMN live_photo_video_id TEXT"),
+    ("asset", "revision", "ALTER TABLE asset ADD COLUMN revision INTEGER NOT NULL DEFAULT 0"),
+    ("asset", "motion_checksum", "ALTER TABLE asset ADD COLUMN motion_checksum TEXT"),
+    ("asset", "commit_started_at", "ALTER TABLE asset ADD COLUMN commit_started_at TEXT"),
+    ("asset", "verified_at", "ALTER TABLE asset ADD COLUMN verified_at TEXT"),
+    ("asset", "last_backfill_id", "ALTER TABLE asset ADD COLUMN last_backfill_id TEXT"),
 )
 
 
@@ -103,3 +115,5 @@ def apply_migrations(
         columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
         if column not in columns:
             conn.execute(ddl)
+    if "live_photo_video_id" in {row[1] for row in conn.execute("PRAGMA table_info(asset)")}:
+        conn.execute("CREATE INDEX IF NOT EXISTS asset_live_photo_video ON asset(live_photo_video_id)")
