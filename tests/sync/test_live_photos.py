@@ -94,6 +94,29 @@ def test_still_only_match_gets_motion_repaired_before_becoming_synced(rig):
     assert remote.uploads == []
 
 
+def test_separate_existing_originals_are_repaired_once_and_deduplicated_from_an_empty_ledger(rig, tmp_path):
+    worker, assets, _, remote, clock, parent, motion = rig
+    remote.present[parent.checksum] = "original-photo"
+    remote.present[motion.checksum] = "original-video"
+    result = worker.process(claim(assets))
+    assert result.outcome is Outcome.UPLOADED
+    assert result.media_key == "original-photo"
+    assert assets.get("still").verified_at is not None
+    assert assets.get("still").motion_checksum == motion.checksum
+    assert remote.trashed == []
+
+    fresh = AssetRepo(connect(tmp_path / "empty-ledger.db"), clock)
+    fresh.upsert_pending(parent, Priority.BACKFILL)
+    replacement = Worker(fresh, remote, worker._resolver, Filters(), RetryPolicy(jitter=0), clock)
+    repeated = replacement.process(claim(fresh))
+    assert repeated.outcome is Outcome.ALREADY_PRESENT
+    assert repeated.media_key == "original-photo"
+    assert fresh.get("still").verified_at is not None
+    assert remote.live_uploads == [(parent.checksum, motion.checksum)]
+    assert remote.uploads == []
+    assert remote.trashed == []
+
+
 def test_closed_window_moves_neither_live_photo_component(rig):
     worker, assets, immich, remote, _, _, _ = rig
     result = worker.process(claim(assets), transfer_allowed=False)

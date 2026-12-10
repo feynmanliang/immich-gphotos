@@ -110,7 +110,9 @@ def upload_live_photo(
         raise GPhotosError("Native Live Photo backup requires Original quality", ErrorClass.UNSUPPORTED_MEDIA)
     verify_source(still, checksum)
     verify_source(motion, motion_checksum)
-    if api.find_remote_media_by_hash(base64.b64decode(motion_checksum)):
+    # An existing still supports video-led reconciliation even if the MOV also exists.
+    # The reverse VideoOriginal direction, with no existing still, is not supported.
+    if not existing_key and api.find_remote_media_by_hash(base64.b64decode(motion_checksum)):
         raise GPhotosError(
             "A separate motion component exists in Google Photos; automatic pairing is not supported",
             ErrorClass.UNSUPPORTED_MEDIA,

@@ -91,13 +91,15 @@ def test_native_commit_preserves_tokens_and_links_the_originals(api, tmp_path, m
     assert order == ["persist intent", "commit"]
 
 
-def test_existing_still_uses_video_led_reconciliation(api, tmp_path, monkeypatch):
+@pytest.mark.parametrize("motion_key", [None, "existing-standalone-video"])
+def test_existing_still_uses_video_led_reconciliation(api, tmp_path, monkeypatch, motion_key):
+    api.find_remote_media_by_hash.return_value = motion_key
     still, motion = tmp_path / "image.jpg", tmp_path / "motion.mov"
     still.write_bytes(b"still")
     motion.write_bytes(b"motion")
     uploader = Mock(return_value=b"\x08\x01")
     monkeypatch.setattr(live_photos, "_upload_component", uploader)
-    live_photos.upload_live_photo(
+    key = live_photos.upload_live_photo(
         api,
         still,
         motion,
@@ -108,6 +110,7 @@ def test_existing_still_uses_video_led_reconciliation(api, tmp_path, monkeypatch
         quality="original",
         existing_key="old-photo",
     )
+    assert key == "old-photo"
     decoded, _ = decode_message(
         api._new_session.return_value.post.call_args.kwargs["data"], live_photos.COMMIT_TYPE
     )
@@ -135,8 +138,7 @@ def test_source_mismatch_blocks_every_remote_write(api, tmp_path):
     api.get_upload_token.assert_not_called()
 
 
-@pytest.mark.parametrize("existing_key", [None, "existing-still"])
-def test_separate_video_match_is_not_silently_paired(api, tmp_path, existing_key):
+def test_motion_only_match_is_not_silently_paired(api, tmp_path):
     still, motion = tmp_path / "image.jpg", tmp_path / "motion.mov"
     still.write_bytes(b"still")
     motion.write_bytes(b"motion")
@@ -151,7 +153,6 @@ def test_separate_video_match_is_not_silently_paired(api, tmp_path, existing_key
             filename="image.jpg",
             motion_filename="motion.mov",
             quality="original",
-            existing_key=existing_key,
         )
     assert error.value.error_class is ErrorClass.UNSUPPORTED_MEDIA
     api.get_upload_token.assert_not_called()
