@@ -47,6 +47,8 @@ def _row_to_stored(row: sqlite3.Row) -> StoredAsset:
         motion_checksum=row["motion_checksum"],
         commit_started_at=row["commit_started_at"],
         verified_at=row["verified_at"],
+        content_checksum=row["content_checksum"],
+        motion_source_checksum=row["motion_source_checksum"],
     )
 
 
@@ -77,7 +79,7 @@ class AssetRepo:
         now = self._clock.now().isoformat()
         with self._conn.lock:
             previous = self._conn.execute(
-                "SELECT immich_updated_at FROM asset WHERE immich_id = ?", (asset.immich_id,)
+                "SELECT * FROM asset WHERE immich_id = ?", (asset.immich_id,)
             ).fetchone()
             if (
                 previous
@@ -117,30 +119,60 @@ class AssetRepo:
                     asset.is_trashed,
                 ),
             )
-            # A checksum or pairing change invalidates the old receipt, even after SYNCED.
+            old = _row_to_stored(previous).asset if previous else None
+            path_version_changed = bool(
+                old
+                and (old.has_path_checksum or asset.has_path_checksum)
+                and (
+                    old.immich_updated_at != asset.immich_updated_at
+                    or old.size_bytes != asset.size_bytes
+                    or old.original_path != asset.original_path
+                )
+            )
+            checksum_changed = bool(old and old.checksum != asset.checksum)
+            pairing_changed = bool(old and old.live_photo_video_id != asset.live_photo_video_id)
+            # A path or metadata change requires rehashing, but is not proof that
+            # the bytes changed. Retain old content identity and ambiguous commit
+            # receipts until record_content_checksums can compare actual bytes.
+            known_content_changed = bool(
+                checksum_changed and not old.has_path_checksum and not asset.has_path_checksum
+            )
             self._conn.execute(
                 "UPDATE asset SET state = ?, revision = revision + 1,"
-                " media_key = CASE WHEN checksum != ? THEN NULL ELSE media_key END,"
-                " motion_checksum = NULL, commit_started_at = NULL, verified_at = NULL,"
+                " media_key = CASE WHEN ? THEN NULL ELSE media_key END,"
+                " content_checksum = CASE WHEN ? THEN NULL ELSE content_checksum END,"
+                " motion_checksum = CASE WHEN ? THEN NULL ELSE motion_checksum END,"
+                " motion_source_checksum = CASE WHEN ? THEN NULL ELSE motion_source_checksum END,"
+                " commit_started_at = CASE WHEN ? THEN NULL ELSE commit_started_at END, verified_at = NULL,"
                 " outcome = NULL, synced_at = NULL, attempts = 0, next_attempt_at = NULL,"
                 " error_class = NULL, last_error = NULL, ineligible_reason = NULL"
-                " WHERE immich_id = ? AND (checksum != ? OR live_photo_video_id IS NOT ?)",
+                " WHERE immich_id = ? AND ?",
                 (
                     AssetState.PENDING.value,
-                    asset.checksum,
+                    known_content_changed,
+                    known_content_changed,
+                    known_content_changed or pairing_changed,
+                    known_content_changed or pairing_changed,
+                    known_content_changed or pairing_changed,
                     asset.immich_id,
-                    asset.checksum,
-                    asset.live_photo_video_id,
+                    checksum_changed or pairing_changed or (path_version_changed and not asset.is_trashed),
                 ),
             )
             # Hidden motion assets can change without changing their parent's checksum.
             self._conn.execute(
                 "UPDATE asset SET state = ?, revision = revision + 1,"
-                " motion_checksum = NULL, commit_started_at = NULL, verified_at = NULL,"
+                " motion_source_checksum = ?, verified_at = NULL,"
                 " outcome = NULL, synced_at = NULL, attempts = 0, next_attempt_at = NULL,"
                 " error_class = NULL, last_error = NULL"
-                " WHERE live_photo_video_id = ? AND motion_checksum IS NOT NULL AND motion_checksum != ?",
-                (AssetState.PENDING.value, asset.immich_id, asset.checksum),
+                " WHERE live_photo_video_id = ? AND motion_checksum IS NOT NULL"
+                " AND (COALESCE(motion_source_checksum, motion_checksum) != ? OR ?)",
+                (
+                    AssetState.PENDING.value,
+                    asset.checksum,
+                    asset.immich_id,
+                    asset.checksum,
+                    path_version_changed,
+                ),
             )
             row = self._conn.execute(
                 "INSERT INTO asset (immich_id, checksum, filename, type, size_bytes,"
@@ -235,13 +267,15 @@ class AssetRepo:
         *,
         expected_revision: int | None = None,
         motion_checksum: str | None = None,
+        content_checksum: str | None = None,
         verified: bool = False,
     ) -> bool:
         with self._conn.lock:
             return (
                 self._conn.execute(
                     "UPDATE asset SET state = ?, outcome = ?, media_key = ?, synced_at = ?,"
-                    " motion_checksum = ?, verified_at = ?, commit_started_at = NULL,"
+                    " motion_checksum = ?, content_checksum = COALESCE(?, content_checksum),"
+                    " verified_at = ?, commit_started_at = NULL,"
                     " error_class = NULL, last_error = NULL, claimed_at = NULL WHERE immich_id = ?"
                     " AND (? IS NULL OR revision = ?)",
                     (
@@ -250,6 +284,7 @@ class AssetRepo:
                         media_key,
                         self._clock.now().isoformat(),
                         motion_checksum,
+                        content_checksum,
                         self._clock.now().isoformat() if verified else None,
                         immich_id,
                         expected_revision,
@@ -258,6 +293,49 @@ class AssetRepo:
                 ).rowcount
                 == 1
             )
+
+    def record_content_checksums(
+        self,
+        stored: StoredAsset,
+        checksum: str,
+        *,
+        motion_checksum: str | None = None,
+        motion_source_checksum: str | None = None,
+    ) -> StoredAsset | None:
+        """Keep source identity separate from Google content identity.
+
+        A changed path or metadata timestamp need not mean changed bytes. Only
+        actual changed content retires the previous Google key/commit receipt.
+        The revision guard prevents a slow download from replacing newer work.
+        """
+        changed = (
+            "(content_checksum IS NOT NULL AND content_checksum != ?)"
+            " OR (motion_checksum IS NOT NULL AND motion_checksum IS NOT ?)"
+        )
+        with self._conn.lock:
+            row = self._conn.execute(
+                "UPDATE asset SET"
+                " media_key = CASE WHEN content_checksum IS NOT NULL AND content_checksum != ?"
+                " THEN NULL ELSE media_key END,"
+                f" commit_started_at = CASE WHEN {changed} THEN NULL ELSE commit_started_at END,"
+                f" verified_at = CASE WHEN {changed} THEN NULL ELSE verified_at END,"
+                " content_checksum = ?, motion_checksum = ?, motion_source_checksum = ?"
+                " WHERE immich_id = ? AND revision = ? AND state = ? RETURNING *",
+                (
+                    checksum,
+                    checksum,
+                    motion_checksum,
+                    checksum,
+                    motion_checksum,
+                    checksum,
+                    motion_checksum,
+                    motion_source_checksum,
+                    stored.asset.immich_id,
+                    stored.revision,
+                    AssetState.UPLOADING.value,
+                ),
+            ).fetchone()
+        return _row_to_stored(row) if row else None
 
     def mark_commit_started(self, stored: StoredAsset, motion_checksum: str, media_key: str | None) -> bool:
         with self._conn.lock:
@@ -439,11 +517,13 @@ class AssetRepo:
 
     def media_key_for_checksum(self, checksum: str) -> str | None:
         with self._conn.lock:
-            row = self._conn.execute(
-                "SELECT media_key FROM asset WHERE checksum = ? AND media_key IS NOT NULL LIMIT 1",
-                (checksum,),
-            ).fetchone()
-        return row["media_key"] if row else None
+            rows = self._conn.execute(
+                "SELECT * FROM asset WHERE (content_checksum = ? OR checksum = ?) AND media_key IS NOT NULL",
+                (checksum, checksum),
+            ).fetchall()
+        return next(
+            (row["media_key"] for row in rows if _row_to_stored(row).google_checksum == checksum), None
+        )
 
     def is_live_photo_motion(self, immich_id: str) -> bool:
         with self._conn.lock:

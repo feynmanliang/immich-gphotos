@@ -56,13 +56,15 @@ class DeletionSweeper:
         candidates = self._assets.trashed_synced()
         if not candidates:
             return DeletionPlan()
+        if any(c.google_checksum is None for c in candidates):
+            return DeletionPlan(blocked=True, reason="External original has no verified content checksum")
         ok, reason = deletion_allowed(
             count=len(candidates),
             synced_total=self._assets.synced_count(),
             policy=self._settings.deletion_policy,
         )
         return DeletionPlan(
-            checksums=[c.asset.checksum for c in candidates],
+            checksums=[c.google_checksum for c in candidates],
             asset_ids=[c.asset.immich_id for c in candidates],
             blocked=not ok,
             reason=reason,

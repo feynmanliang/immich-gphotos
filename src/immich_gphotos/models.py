@@ -1,3 +1,5 @@
+import base64
+import hashlib
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
 
@@ -66,7 +68,7 @@ class Asset:
     """An Immich asset as seen from either the webhook payload or the search API."""
 
     immich_id: str
-    checksum: str  # base64 SHA-1
+    checksum: str  # Immich's base64 SHA-1: file contents or "path:" + original_path
     filename: str
     type: str  # "IMAGE" | "VIDEO"
     size_bytes: int | None
@@ -85,6 +87,18 @@ class Asset:
     # the field simply leaves the upload undated, as before.
     taken_at: str | None = None
     live_photo_video_id: str | None = None
+
+    @property
+    def has_path_checksum(self) -> bool:
+        """Immich external libraries use sha1-path, omitted from its response DTO.
+
+        Recognize the exact formula; never treat an arbitrary content mismatch
+        as an external-library asset or weaken managed-original verification.
+        """
+        if self.original_path is None:
+            return False
+        digest = hashlib.sha1(f"path:{self.original_path}".encode()).digest()
+        return self.checksum == base64.b64encode(digest).decode()
 
 
 @dataclass(frozen=True)
@@ -105,3 +119,10 @@ class StoredAsset:
     motion_checksum: str | None = None
     commit_started_at: str | None = None
     verified_at: str | None = None
+    content_checksum: str | None = None
+    motion_source_checksum: str | None = None
+
+    @property
+    def google_checksum(self) -> str | None:
+        """Content identity only; a path checksum must never reach Google."""
+        return self.content_checksum or (None if self.asset.has_path_checksum else self.asset.checksum)

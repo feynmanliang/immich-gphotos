@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS asset (
   synced_at         TEXT,
   revision          INTEGER NOT NULL DEFAULT 0,
   motion_checksum   TEXT,
+  content_checksum  TEXT,
+  motion_source_checksum TEXT,
   commit_started_at TEXT,
   verified_at       TEXT,
   last_backfill_id  TEXT
@@ -80,6 +82,8 @@ COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("asset", "live_photo_video_id", "ALTER TABLE asset ADD COLUMN live_photo_video_id TEXT"),
     ("asset", "revision", "ALTER TABLE asset ADD COLUMN revision INTEGER NOT NULL DEFAULT 0"),
     ("asset", "motion_checksum", "ALTER TABLE asset ADD COLUMN motion_checksum TEXT"),
+    ("asset", "content_checksum", "ALTER TABLE asset ADD COLUMN content_checksum TEXT"),
+    ("asset", "motion_source_checksum", "ALTER TABLE asset ADD COLUMN motion_source_checksum TEXT"),
     ("asset", "commit_started_at", "ALTER TABLE asset ADD COLUMN commit_started_at TEXT"),
     ("asset", "verified_at", "ALTER TABLE asset ADD COLUMN verified_at TEXT"),
     ("asset", "last_backfill_id", "ALTER TABLE asset ADD COLUMN last_backfill_id TEXT"),
@@ -117,3 +121,5 @@ def apply_migrations(
             conn.execute(ddl)
     if "live_photo_video_id" in {row[1] for row in conn.execute("PRAGMA table_info(asset)")}:
         conn.execute("CREATE INDEX IF NOT EXISTS asset_live_photo_video ON asset(live_photo_video_id)")
+    if "content_checksum" in {row[1] for row in conn.execute("PRAGMA table_info(asset)")}:
+        conn.execute("CREATE INDEX IF NOT EXISTS asset_content_checksum ON asset(content_checksum)")

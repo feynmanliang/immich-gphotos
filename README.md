@@ -20,7 +20,7 @@ It exists for one situation in particular: you've moved to Immich, you're happy 
 ## Why you might want it
 
 - 📸 **Every new photo, automatically.** Immich's own workflow system pushes new assets across the moment they land. No polling loop, no cron job, no export scripts.
-- ⚡ **It won't re-upload your library.** Immich stores a SHA-1 checksum of every original, and that is exactly what Google Photos deduplicates on. Before moving a single byte it asks Google "do you already have this?" For most people — whose phone was uploading to Google long before they found Immich — the answer is usually yes, and the backfill costs almost no bandwidth.
+- ⚡ **Existing originals are deduplicated.** Google Photos is checked by the file's content SHA-1 before uploading. Managed Immich uploads already carry that hash. External-library checksums identify file paths, so their originals are read and hashed first. An exact match skips the Google upload; verification can still require downloading Google's original.
 - 🛟 **It notices what the webhook missed.** Immich's webhooks are fire-and-forget and never retried. A reconciler re-reads everything Immich changed since its last *complete* pass, so an asset created while the container was down still gets backed up. Nothing is ever known only by a webhook.
 - 🖼️ **Live Photos keep both originals.** JPEG/MOV and HEIC/MOV pairs linked by Immich are committed as one native Google item and verified by downloading both originals. Android originals that already contain the exact extracted clip use the existing single-file upload. Linked clips are not uploaded as separate timeline videos.
 - 🗂️ **Albums come along.** Immich albums are recreated in Google Photos and kept in step, including splitting anything past Google's 20,000-item album limit.
@@ -81,6 +81,8 @@ Backfill compares paginated metadata with an independent, owner-scoped Immich do
 Starting backfill also enables daily manifest checks and weekly full metadata/Google audits. Weekly audits wait for the transfer backlog to drain. The existing webhook and overlapping 15-minute reconciler handle new arrivals. Discovery cursors, inventory gaps and upload receipts survive restarts; resetting backfill stops the recurring checks.
 
 Enable **Verify originals** in setup or Settings for byte-for-byte coverage of ordinary photos and videos. This reads the Immich original, checks its SHA-1, and downloads Google's original to compare size and SHA-1. It uses additional LAN and download bandwidth even for duplicates. The default remains off for compatibility: ordinary synced rows then represent catalog matches or upload receipts, not verified restores. Start another full backfill after enabling verification to audit existing receipts. Live Photos always require original-byte verification.
+
+External libraries require an original read even when **Verify originals** is off: Immich's `sha1-path` checksum is SHA-1 of `path:` plus `originalPath`, not of the file. The service recognizes that exact formula, computes the content hash, and stores it separately from Immich's source identity. Both components of an external Live Photo are handled this way. Updated external metadata queues a fresh content check, and full audits rehash unchanged metadata too. Metadata changes and renames preserve earlier Google receipts until the bytes prove the content changed; missing previously recorded items remain held for review.
 
 The dashboard separates verified originals, verified Live Photos and catalog-only receipts. These are ledger counts, not a claim that every current source item has been inspected. Changed checksums or motion links invalidate earlier verification. A stale Immich checksum, conflicting remote motion, a separate existing MOV, a trashed Google candidate or a missing previously recorded Google item is held for review. No visual similarity matching is performed. Google's hash lookup hides Trash: a first backfill with no prior receipt cannot distinguish a trashed item from a never-uploaded file and may attempt an upload. Previously recorded missing items are not automatically restored.
 
@@ -250,6 +252,9 @@ Immich ──workflow(AssetCreate)──> webhook ──> queue
                                                │
 Immich REST <──── reconciler (every 15m) ──────┤
                                                ▼
+                                 resolve content hash
+                              (read external originals)
+                                               │
                                      ask Google: got this hash?
                                        │                  │
                                     yes│                  │no
@@ -265,7 +270,7 @@ The asset table *is* the work queue, so there's no second store to drift out of 
 Tested end to end against a real Immich 3.2.2 instance and a real Google Photos account:
 
 - ✅ The `AssetCreate` webhook fires and its payload parses, including the `Buffer`-shaped checksum field.
-- ✅ That checksum is the SHA-1 of the original file — the assumption the entire dedup design rests on.
+- ✅ Managed-upload checksums match the original file's SHA-1. External libraries use path hashes and require reading the originals to compute their content hashes.
 - ✅ A hash Google already holds is recognised without uploading anything.
 - ✅ Upload, dedup lookup and trash all work through the real API.
 - ✅ Motion photos: with real Pixel and Samsung samples, Immich extracts the video into a hidden asset, leaves the original JPEG byte-identical, and the eligibility rule uploads the still while skipping the clip.

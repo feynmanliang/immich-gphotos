@@ -417,6 +417,7 @@ def test_a_release_leaves_the_failure_backoff_that_replaced_a_reclaimed_bandwidt
     "removed_columns",
     [
         ("bandwidth_deferred_at",),
+        ("content_checksum", "motion_source_checksum"),
         (
             "live_photo_video_id",
             "revision",
