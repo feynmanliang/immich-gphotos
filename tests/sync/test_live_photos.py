@@ -274,3 +274,121 @@ def test_existing_still_repair_meters_only_motion_upload_bytes(rig):
     worker._bandwidth.take.return_value = 100
     assert worker.process(claim(assets)).deferred
     worker._bandwidth.take.assert_called_once_with(6)
+
+
+def require_existing_still_for_separate_motion(remote):
+    native = remote.upload_live_photo
+
+    def guarded(*args, **kwargs):
+        if not kwargs.get("existing_key") and kwargs["motion_checksum"] in remote.present:
+            raise GPhotosError(
+                "A separate motion component exists in Google Photos; automatic pairing is not supported",
+                ErrorClass.UNSUPPORTED_MEDIA,
+            )
+        return native(*args, **kwargs)
+
+    remote.upload_live_photo = Mock(side_effect=guarded)
+
+
+def test_motion_only_match_creates_one_still_then_pairs_and_deduplicates(rig, tmp_path):
+    worker, assets, _, remote, clock, parent, motion = rig
+    remote.present[motion.checksum] = "original-video"
+    require_existing_still_for_separate_motion(remote)
+
+    result = worker.process(claim(assets))
+
+    assert result.state is AssetState.SYNCED
+    assert result.outcome is Outcome.UPLOADED
+    assert remote.uploads == [(parent.checksum, parent.filename)]
+    assert remote.live_uploads == [(parent.checksum, motion.checksum)]
+    assert result.media_key == remote.present[parent.checksum]
+    assert remote.upload_live_photo.call_args.kwargs["existing_key"] == result.media_key
+    assert remote.present[motion.checksum] == "original-video"
+    assert assets.get("still").verified_at is not None
+    assert assets.get("still").motion_checksum == motion.checksum
+    assert assets.get("still").commit_started_at is None
+    assert remote.trashed == []
+    assert list((tmp_path / "scratch").iterdir()) == []
+
+    fresh = AssetRepo(connect(tmp_path / "motion-only-empty-ledger.db"), clock)
+    fresh.upsert_pending(parent, Priority.BACKFILL)
+    replacement = Worker(fresh, remote, worker._resolver, Filters(), RetryPolicy(jitter=0), clock)
+    repeated = replacement.process(claim(fresh))
+    assert repeated.outcome is Outcome.ALREADY_PRESENT
+    assert repeated.media_key == result.media_key
+    assert len(remote.uploads) == len(remote.live_uploads) == 1
+
+
+@pytest.mark.parametrize("failure_phase", ["still_reply", "still_verification", "native_reply"])
+def test_motion_only_partial_work_recovers_after_restart_without_reupload(rig, tmp_path, failure_phase):
+    worker, assets, _, remote, clock, parent, motion = rig
+    remote.present[motion.checksum] = "original-video"
+    require_existing_still_for_separate_motion(remote)
+    upload_still = remote.upload
+    upload_native = remote.upload_live_photo
+    verify_original = remote.verify_original
+
+    def lose_still_reply(*args, **kwargs):
+        upload_still(*args, **kwargs)
+        raise GPhotosError("Still accepted but reply lost", ErrorClass.TRANSIENT)
+
+    def lose_native_reply(*args, **kwargs):
+        upload_native(*args, **kwargs)
+        raise GPhotosError("Native commit accepted but reply lost", ErrorClass.TRANSIENT)
+
+    if failure_phase == "still_reply":
+        remote.upload = lose_still_reply
+    elif failure_phase == "still_verification":
+        remote.verify_original = Mock(
+            side_effect=GPhotosError("Still original is not ready", ErrorClass.TRANSIENT)
+        )
+    else:
+        remote.upload_live_photo = lose_native_reply
+
+    result = worker.process(claim(assets))
+    assert result.state is AssetState.PENDING
+    assert assets.synced_count() == 0
+    assert assets.get("still").verified_at is None
+    photo_key = remote.present[parent.checksum]
+    assert remote.uploads == [(parent.checksum, parent.filename)]
+    if failure_phase == "native_reply":
+        assert assets.get("still").commit_started_at is not None
+        assert assets.get("still").media_key == photo_key
+        # The recorded destination must recover a committed pair even when the
+        # checksum lookup temporarily misses it after restart.
+        del remote.present[parent.checksum]
+    else:
+        assert assets.get("still").commit_started_at is None
+        assert remote.live_uploads == []
+
+    remote.upload = upload_still
+    remote.upload_live_photo = upload_native
+    remote.verify_original = verify_original
+    clock.advance(timedelta(hours=1))
+    restarted = AssetRepo(connect(tmp_path / "state.db"), clock)
+    replacement = Worker(restarted, remote, worker._resolver, Filters(), RetryPolicy(jitter=0), clock)
+    recovered = replacement.process(claim(restarted))
+    assert recovered.state is AssetState.SYNCED
+    assert recovered.media_key == photo_key
+    assert restarted.get("still").verified_at is not None
+    assert len(remote.uploads) == len(remote.live_uploads) == 1
+    assert remote.present[motion.checksum] == "original-video"
+    assert remote.trashed == []
+
+
+def test_motion_only_repair_meters_both_components_before_creating_the_still(rig):
+    worker, assets, _, remote, clock, parent, motion = rig
+    remote.present[motion.checksum] = "original-video"
+    require_existing_still_for_separate_motion(remote)
+    bandwidth = Mock()
+    bandwidth.take.return_value = 100
+    worker._bandwidth = bandwidth
+    assert worker.process(claim(assets)).deferred
+    bandwidth.take.assert_called_once_with(parent.size_bytes + motion.size_bytes)
+    assert remote.uploads == []
+    assert remote.live_uploads == []
+
+    clock.advance(timedelta(seconds=100))
+    assert worker.process(claim(assets)).state is AssetState.SYNCED
+    bandwidth.take.assert_called_once_with(parent.size_bytes + motion.size_bytes)
+    assert len(remote.uploads) == len(remote.live_uploads) == 1

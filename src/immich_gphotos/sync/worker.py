@@ -396,6 +396,14 @@ class Worker:
 
             try:
                 with self._gate if self._gate is not None else nullcontext():
+                    if not embedded and key is None and self._gphotos.exists(motion_checksum):
+                        # A standalone movie needs a still destination for the native commit.
+                        # Keep this stage outside the native commit checkpoint so a restart
+                        # can discover the new still and finish pairing it.
+                        key = self._gphotos.upload(
+                            still_bytes.path, checksum=checksum, filename=asset.filename
+                        )
+                        self._gphotos.verify_original(key, checksum=checksum, size=verification["size"])
                     if embedded:
                         key = self._gphotos.upload(
                             still_bytes.path,
