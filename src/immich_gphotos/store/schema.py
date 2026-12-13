@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS asset (
   content_checksum  TEXT,
   motion_source_checksum TEXT,
   commit_started_at TEXT,
+  commit_phase      TEXT,
   verified_at       TEXT,
   last_backfill_id  TEXT
 );
@@ -85,6 +86,7 @@ COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("asset", "content_checksum", "ALTER TABLE asset ADD COLUMN content_checksum TEXT"),
     ("asset", "motion_source_checksum", "ALTER TABLE asset ADD COLUMN motion_source_checksum TEXT"),
     ("asset", "commit_started_at", "ALTER TABLE asset ADD COLUMN commit_started_at TEXT"),
+    ("asset", "commit_phase", "ALTER TABLE asset ADD COLUMN commit_phase TEXT"),
     ("asset", "verified_at", "ALTER TABLE asset ADD COLUMN verified_at TEXT"),
     ("asset", "last_backfill_id", "ALTER TABLE asset ADD COLUMN last_backfill_id TEXT"),
 )

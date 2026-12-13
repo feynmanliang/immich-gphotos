@@ -14,8 +14,8 @@ class AssetState(StrEnum):
     def is_terminal(self) -> bool:
         """Terminal means the reconciler will not re-enqueue it.
 
-        This is true of every INELIGIBLE row *except* one whose
-        `ineligible_reason` is `ALBUM_EXCLUDED_REASON` -- see that constant
+        This is true of every INELIGIBLE row except a mutable album or asset
+        exclusion -- see the reason constants below
         and `store.assets.AssetRepo.upsert_pending`, which is where that
         distinction is actually enforced (this method only ever sees a
         bare `AssetState`, not the reason, so it cannot make the
@@ -27,8 +27,7 @@ class AssetState(StrEnum):
 # `sync.eligibility.check_eligibility` returns this as the ineligibility
 # reason when `filters.album_allowlist` is set and the asset is not (yet, or
 # any longer) a member of an allowed album. Album membership is mutable and
-# resolved fresh every tick, so -- unlike every other ineligibility reason --
-# this one must not stick forever the way plain INELIGIBLE otherwise does:
+# resolved fresh every tick, so this reason must be reconsidered on discovery:
 # `store.assets.AssetRepo.upsert_pending` reopens a row carrying this exact
 # reason back to PENDING instead of leaving it terminal, which is what lets a
 # later webhook or reconciler pass actually re-evaluate membership. Shared
@@ -37,10 +36,24 @@ class AssetState(StrEnum):
 # never drift apart.
 ALBUM_EXCLUDED_REASON = "album_excluded"
 
+# Explicit exclusions can be removed from startup configuration. Discovery
+# must be able to reconsider them, while preserving existing sync receipts.
+ASSET_EXCLUDED_REASON = "asset_excluded"
+
 
 class Outcome(StrEnum):
     UPLOADED = "uploaded"
     ALREADY_PRESENT = "already_present"
+
+
+class CommitPhase(StrEnum):
+    ORIGINAL = "original"
+    LIVE_PHOTO_STILL = "live_photo_still"
+    LIVE_PHOTO = "live_photo"
+
+
+class PendingCommitSourceChangedError(RuntimeError):
+    """New motion bytes cannot replace an unresolved native commit's identity."""
 
 
 class ErrorClass(StrEnum):
@@ -121,6 +134,7 @@ class StoredAsset:
     verified_at: str | None = None
     content_checksum: str | None = None
     motion_source_checksum: str | None = None
+    commit_phase: CommitPhase | None = None
 
     @property
     def google_checksum(self) -> str | None:

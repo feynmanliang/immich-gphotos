@@ -177,6 +177,19 @@ def test_retrying_an_unknown_asset_is_404(rig):
     assert http.post("/api/failures/nope/retry").status_code == 404
 
 
+def test_manual_retry_keeps_an_uncertain_commit(rig):
+    http, assets, _ = rig
+    assets.upsert_pending(asset("a"), Priority.WEBHOOK)
+    stored = assets.claim_next(limit=1)[0]
+    assert assets.mark_commit_started(stored, None, None)
+    intent = assets.get("a").commit_started_at
+    assets.mark_failed("a", ErrorClass.TRANSIENT, "Generated uncertain commit")
+    assert http.post("/api/failures/a/retry").status_code == 200
+    after = assets.get("a")
+    assert after.state is AssetState.PENDING and after.commit_started_at == intent
+    assert after.media_key is None
+
+
 def test_retrying_a_non_quarantined_asset_is_404_and_leaves_it_unchanged(rig):
     http, assets, _ = rig
     assets.upsert_pending(asset("a"), Priority.WEBHOOK)

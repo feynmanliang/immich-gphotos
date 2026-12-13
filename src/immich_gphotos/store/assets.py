@@ -1,16 +1,20 @@
 import json
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 from immich_gphotos.clock import Clock
 from immich_gphotos.logging import Redactor
 from immich_gphotos.models import (
     ALBUM_EXCLUDED_REASON,
+    ASSET_EXCLUDED_REASON,
     Asset,
     AssetState,
+    CommitPhase,
     ErrorClass,
     Outcome,
+    PendingCommitSourceChangedError,
     Priority,
     StoredAsset,
 )
@@ -46,6 +50,7 @@ def _row_to_stored(row: sqlite3.Row) -> StoredAsset:
         revision=row["revision"],
         motion_checksum=row["motion_checksum"],
         commit_started_at=row["commit_started_at"],
+        commit_phase=CommitPhase(row["commit_phase"]) if row["commit_phase"] else None,
         verified_at=row["verified_at"],
         content_checksum=row["content_checksum"],
         motion_source_checksum=row["motion_source_checksum"],
@@ -137,13 +142,16 @@ class AssetRepo:
             known_content_changed = bool(
                 checksum_changed and not old.has_path_checksum and not asset.has_path_checksum
             )
+            # Relinking a companion is not evidence of changed bytes. Preserve
+            # commit identity until the current originals can be compared.
             self._conn.execute(
                 "UPDATE asset SET state = ?, revision = revision + 1,"
                 " media_key = CASE WHEN ? THEN NULL ELSE media_key END,"
                 " content_checksum = CASE WHEN ? THEN NULL ELSE content_checksum END,"
                 " motion_checksum = CASE WHEN ? THEN NULL ELSE motion_checksum END,"
                 " motion_source_checksum = CASE WHEN ? THEN NULL ELSE motion_source_checksum END,"
-                " commit_started_at = CASE WHEN ? THEN NULL ELSE commit_started_at END, verified_at = NULL,"
+                " commit_started_at = CASE WHEN ? THEN NULL ELSE commit_started_at END,"
+                " commit_phase = CASE WHEN ? THEN NULL ELSE commit_phase END, verified_at = NULL,"
                 " outcome = NULL, synced_at = NULL, attempts = 0, next_attempt_at = NULL,"
                 " error_class = NULL, last_error = NULL, ineligible_reason = NULL"
                 " WHERE immich_id = ? AND ?",
@@ -151,9 +159,10 @@ class AssetRepo:
                     AssetState.PENDING.value,
                     known_content_changed,
                     known_content_changed,
-                    known_content_changed or pairing_changed,
-                    known_content_changed or pairing_changed,
-                    known_content_changed or pairing_changed,
+                    known_content_changed,
+                    known_content_changed,
+                    known_content_changed,
+                    known_content_changed,
                     asset.immich_id,
                     checksum_changed or pairing_changed or (path_version_changed and not asset.is_trashed),
                 ),
@@ -181,16 +190,16 @@ class AssetRepo:
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
                 " ON CONFLICT(immich_id) DO UPDATE SET"
                 "  state = CASE"
-                "    WHEN state = ? AND ineligible_reason = ? THEN ?"
+                "    WHEN state = ? AND ineligible_reason IN (?,?) THEN ?"
                 "    ELSE state"
                 "  END,"
                 "  priority = CASE"
                 "    WHEN state = ? THEN priority"
-                "    WHEN state = ? AND ineligible_reason != ? THEN priority"
+                "    WHEN state = ? AND ineligible_reason NOT IN (?,?) THEN priority"
                 "    ELSE MIN(priority, excluded.priority)"
                 "  END,"
                 "  ineligible_reason = CASE"
-                "    WHEN state = ? AND ineligible_reason = ? THEN NULL"
+                "    WHEN state = ? AND ineligible_reason IN (?,?) THEN NULL"
                 "    ELSE ineligible_reason"
                 "  END,"
                 "  is_trashed = excluded.is_trashed,"
@@ -225,22 +234,25 @@ class AssetRepo:
                     now,
                     asset.live_photo_video_id,
                     scan_id,
-                    # state CASE: reopen a soft (album_excluded) ineligibility.
+                    # Reconsider mutable policy exclusions during discovery.
                     AssetState.INELIGIBLE.value,
                     ALBUM_EXCLUDED_REASON,
+                    ASSET_EXCLUDED_REASON,
                     AssetState.PENDING.value,
                     # priority CASE: SYNCED keeps its priority unconditionally;
                     # INELIGIBLE keeps it only for a genuinely terminal reason.
-                    # A reopened album_excluded row falls through to the
+                    # A reopened policy-excluded row falls through to the
                     # MIN(...) branch like any other non-terminal row.
                     AssetState.SYNCED.value,
                     AssetState.INELIGIBLE.value,
                     ALBUM_EXCLUDED_REASON,
+                    ASSET_EXCLUDED_REASON,
                     # ineligible_reason CASE: clear it along with the reopen
                     # above, so a row back in PENDING does not keep showing a
                     # stale reason it no longer has.
                     AssetState.INELIGIBLE.value,
                     ALBUM_EXCLUDED_REASON,
+                    ASSET_EXCLUDED_REASON,
                 ),
             ).fetchone()
         return not AssetState(row["state"]).is_terminal()
@@ -275,7 +287,7 @@ class AssetRepo:
                 self._conn.execute(
                     "UPDATE asset SET state = ?, outcome = ?, media_key = ?, synced_at = ?,"
                     " motion_checksum = ?, content_checksum = COALESCE(?, content_checksum),"
-                    " verified_at = ?, commit_started_at = NULL,"
+                    " verified_at = ?, commit_started_at = NULL, commit_phase = NULL,"
                     " error_class = NULL, last_error = NULL, claimed_at = NULL WHERE immich_id = ?"
                     " AND (? IS NULL OR revision = ?)",
                     (
@@ -305,26 +317,47 @@ class AssetRepo:
         """Keep source identity separate from Google content identity.
 
         A changed path or metadata timestamp need not mean changed bytes. Only
-        actual changed content retires the previous Google key/commit receipt.
+        actual changed still content retires the previous Google key/commit receipt.
+        A still-only commit survives motion changes. Unresolved native commits
+        retain their original motion identity and wait for review if it changes.
         The revision guard prevents a slow download from replacing newer work.
         """
-        changed = (
-            "(content_checksum IS NOT NULL AND content_checksum != ?)"
-            " OR (motion_checksum IS NOT NULL AND motion_checksum IS NOT ?)"
-        )
+        still_changed = "(content_checksum IS NOT NULL AND content_checksum != ?)"
+        changed = still_changed + " OR (motion_checksum IS NOT NULL AND motion_checksum IS NOT ?)"
         with self._conn.lock:
+            previous = self._conn.execute(
+                "SELECT content_checksum, motion_checksum, commit_started_at, commit_phase"
+                " FROM asset WHERE immich_id = ? AND revision = ? AND state = ?",
+                (stored.asset.immich_id, stored.revision, AssetState.UPLOADING.value),
+            ).fetchone()
+            if previous is None:
+                return None
+            new_still = previous["content_checksum"] is not None and previous["content_checksum"] != checksum
+            new_motion = (
+                previous["motion_checksum"] is not None and previous["motion_checksum"] != motion_checksum
+            )
+            if (
+                previous["commit_started_at"] is not None
+                and previous["commit_phase"] in (None, CommitPhase.LIVE_PHOTO.value)
+                and new_motion
+                and not new_still
+            ):
+                raise PendingCommitSourceChangedError(
+                    "Motion changed while a previous Live Photo commit is unresolved; review required"
+                )
             row = self._conn.execute(
                 "UPDATE asset SET"
                 " media_key = CASE WHEN content_checksum IS NOT NULL AND content_checksum != ?"
                 " THEN NULL ELSE media_key END,"
-                f" commit_started_at = CASE WHEN {changed} THEN NULL ELSE commit_started_at END,"
+                f" commit_started_at = CASE WHEN {still_changed} THEN NULL ELSE commit_started_at END,"
+                f" commit_phase = CASE WHEN {still_changed} THEN NULL ELSE commit_phase END,"
                 f" verified_at = CASE WHEN {changed} THEN NULL ELSE verified_at END,"
                 " content_checksum = ?, motion_checksum = ?, motion_source_checksum = ?"
                 " WHERE immich_id = ? AND revision = ? AND state = ? RETURNING *",
                 (
                     checksum,
                     checksum,
-                    motion_checksum,
+                    checksum,
                     checksum,
                     motion_checksum,
                     checksum,
@@ -337,19 +370,74 @@ class AssetRepo:
             ).fetchone()
         return _row_to_stored(row) if row else None
 
-    def mark_commit_started(self, stored: StoredAsset, motion_checksum: str, media_key: str | None) -> bool:
+    @contextmanager
+    def _durable_write(self) -> Iterator[None]:
+        """Sync a receipt before an external side effect, then restore the setting.
+
+        WAL/NORMAL survives a process restart but can lose recent transactions
+        after an OS crash. Intent and presence witnesses need WAL/FULL before
+        Google work continues. The connection lock also excludes other users
+        while its connection-local setting changes.
+        """
         with self._conn.lock:
+            if self._conn.in_transaction:
+                raise RuntimeError("Upload receipts require an autocommit connection")
+            if self._conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+                raise RuntimeError("Upload receipts require WAL mode")
+            previous = self._conn.execute("PRAGMA synchronous").fetchone()[0]
+            if previous not in (0, 1, 2, 3):
+                raise RuntimeError("Unknown SQLite synchronization setting")
+            try:
+                if previous < 2:
+                    self._conn.execute("PRAGMA synchronous=FULL")
+                if self._conn.execute("PRAGMA synchronous").fetchone()[0] < 2:
+                    raise RuntimeError("SQLite receipt synchronization unavailable")
+                yield
+            finally:
+                if previous < 2:
+                    self._conn.execute(f"PRAGMA synchronous={previous}")
+
+    def record_existing_key(self, stored: StoredAsset, media_key: str) -> bool:
+        """Retain a presence witness if verification fails, without inventing a commit.
+
+        Preserve any earlier receipt; a fresh lookup may return another key for
+        the same content, but only successful verification may replace it.
+        """
+        with self._durable_write():
             return (
                 self._conn.execute(
-                    "UPDATE asset SET commit_started_at = ?, motion_checksum = ?, media_key = ?"
-                    " WHERE immich_id = ? AND revision = ? AND commit_started_at IS NULL AND state = ?",
+                    "UPDATE asset SET media_key = COALESCE(media_key, ?)"
+                    " WHERE immich_id = ? AND revision = ? AND state = ?",
+                    (media_key, stored.asset.immich_id, stored.revision, AssetState.UPLOADING.value),
+                ).rowcount
+                == 1
+            )
+
+    def mark_commit_started(
+        self,
+        stored: StoredAsset,
+        motion_checksum: str | None,
+        media_key: str | None,
+        *,
+        phase: CommitPhase | None = None,
+    ) -> bool:
+        phase = phase or (CommitPhase.LIVE_PHOTO if motion_checksum else CommitPhase.ORIGINAL)
+        with self._durable_write():
+            return (
+                self._conn.execute(
+                    "UPDATE asset SET commit_started_at = ?, commit_phase = ?,"
+                    " motion_checksum = ?, media_key = ?"
+                    " WHERE immich_id = ? AND revision = ? AND commit_started_at IS NULL AND state = ?"
+                    " AND (media_key IS NULL OR media_key IS ?)",
                     (
                         self._clock.now().isoformat(),
+                        phase.value,
                         motion_checksum,
                         media_key,
                         stored.asset.immich_id,
                         stored.revision,
                         AssetState.UPLOADING.value,
+                        media_key,
                     ),
                 ).rowcount
                 == 1
@@ -366,8 +454,32 @@ class AssetRepo:
     def clear_rejected_commit(self, stored: StoredAsset) -> None:
         with self._conn.lock:
             self._conn.execute(
-                "UPDATE asset SET commit_started_at = NULL WHERE immich_id = ? AND revision = ?",
+                "UPDATE asset SET commit_started_at = NULL, commit_phase = NULL"
+                " WHERE immich_id = ? AND revision = ?",
                 (stored.asset.immich_id, stored.revision),
+            )
+
+    def finish_verified_still_commit(self, stored: StoredAsset, media_key: str) -> bool:
+        """Advance a verified standalone still to native pairing without losing its receipt."""
+        with self._durable_write():
+            return (
+                self._conn.execute(
+                    "UPDATE asset SET media_key = ?, commit_started_at = NULL, commit_phase = NULL"
+                    " WHERE immich_id = ? AND revision = ? AND state = ?"
+                    " AND commit_started_at IS NOT NULL"
+                    " AND (commit_phase = ? OR (commit_phase = ? AND live_photo_video_id IS NOT NULL))"
+                    " AND (media_key IS NULL OR media_key IS ?)",
+                    (
+                        media_key,
+                        stored.asset.immich_id,
+                        stored.revision,
+                        AssetState.UPLOADING.value,
+                        CommitPhase.LIVE_PHOTO_STILL.value,
+                        CommitPhase.ORIGINAL.value,
+                        media_key,
+                    ),
+                ).rowcount
+                == 1
             )
 
     def mark_ineligible(self, immich_id: str, reason: str, *, expected_revision: int | None = None) -> None:
@@ -588,10 +700,11 @@ class AssetRepo:
         return [_row_to_stored(r) for r in rows]
 
     def retry_now(self, immich_id: str) -> bool:
+        """Recheck a failed row without discarding an uncertain external commit."""
         with self._conn.lock:
             cur = self._conn.execute(
                 "UPDATE asset SET state = ?, attempts = 0, next_attempt_at = NULL,"
-                " error_class = NULL, last_error = NULL, commit_started_at = NULL"
+                " error_class = NULL, last_error = NULL"
                 " WHERE immich_id = ? AND state = ?",
                 (AssetState.PENDING.value, immich_id, AssetState.FAILED.value),
             )

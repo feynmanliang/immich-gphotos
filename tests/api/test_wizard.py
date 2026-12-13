@@ -8,6 +8,7 @@ immich/gphotos client test suites already use.
 """
 
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -64,7 +65,7 @@ def mock_server(version=(3, 2, 2), permissions=None, method_keys=None):
 
 class _FakeGpmcOk:
     def __init__(self, *args, **kwargs) -> None:
-        pass
+        self.api = SimpleNamespace()
 
     def get_media_key_by_hash(self, checksum):
         return None

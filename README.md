@@ -90,6 +90,8 @@ Native Live Photos use the stock **gpmc 0.9.0** authentication/session and uploa
 
 When a linked motion clip already exists as a standalone Google video but its matching still is missing, the worker uploads and verifies the still, then attaches the motion to that new still as a native Live Photo. The standalone video is preserved. When the matching still already exists separately, the worker reuses its Google ID.
 
+Adding or changing a Live Photo companion preserves any unresolved upload of the unchanged still. The worker verifies that still before pairing it, including when its first upload was an ordinary photo. If an unresolved native pair's motion bytes change, the row stays held for review with its earlier commit identity intact.
+
 ### The Immich API key
 
 Create it in Immich under **Account Settings → API Keys**. It needs:
@@ -265,7 +267,7 @@ Immich REST <──── reconciler (every 15m) ──────┤
                                                  (direct mount | API download)
 ```
 
-The asset table *is* the work queue, so there's no second store to drift out of sync with it. Workers claim rows atomically. Google hash lookups find existing content even with an empty local ledger; exact verification distinguishes an existing still from a complete Live Photo. Native upload intent is persisted before commit so an uncertain reply can be verified after restart without blindly committing again.
+The asset table *is* the work queue, so there's no second store to drift out of sync with it. Workers claim rows atomically. Google hash lookups find existing content even with an empty local ledger; exact verification distinguishes an existing still from a complete Live Photo. Ordinary and native upload intents are persisted before their commit POSTs. Commit requests cannot redirect or retry, and uncertain replies retain their receipts across restart and manual retry. See [upload receipts and retries](docs/upload-receipts.md) for recovery behavior and older-ledger limitations.
 
 ## What has actually been verified
 

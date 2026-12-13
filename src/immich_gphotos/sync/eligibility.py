@@ -1,5 +1,5 @@
 from immich_gphotos.config import Filters
-from immich_gphotos.models import ALBUM_EXCLUDED_REASON, Asset
+from immich_gphotos.models import ALBUM_EXCLUDED_REASON, ASSET_EXCLUDED_REASON, Asset
 
 RAW_EXTENSIONS = frozenset(
     {
@@ -21,6 +21,14 @@ RAW_EXTENSIONS = frozenset(
 )
 
 SYNCABLE_VISIBILITY = frozenset({"timeline", "archive"})
+
+
+def is_asset_excluded(asset: Asset, filters: Filters) -> bool:
+    """Exclude a listed asset and a Live Photo containing a listed motion asset."""
+    return (
+        asset.immich_id in filters.excluded_asset_ids
+        or asset.live_photo_video_id in filters.excluded_asset_ids
+    )
 
 
 def check_eligibility(
@@ -48,6 +56,8 @@ def check_eligibility(
     asset that just has not been added to the album yet -- excludes for now,
     not forever.
     """
+    if is_asset_excluded(asset, filters):
+        return ASSET_EXCLUDED_REASON
     if asset.visibility not in SYNCABLE_VISIBILITY:
         return asset.visibility
     if asset.visibility == "archive" and not filters.include_archived:

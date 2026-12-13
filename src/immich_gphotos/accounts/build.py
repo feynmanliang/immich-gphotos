@@ -29,6 +29,7 @@ from immich_gphotos.config import (
     MIN_WORKER_THREADS,
     Quality,
     Settings,
+    load_asset_exclusions,
 )
 from immich_gphotos.gphotos.client import GpmcClient
 from immich_gphotos.gphotos.fake import FakeGooglePhotosClient
@@ -176,6 +177,9 @@ def build_account_services(
     whole process shares rather than a private copy of its own.
     """
     env = env if env is not None else os.environ
+    # Validate before opening the ledger or constructing clients. A missing or
+    # malformed configured policy must never start an unrestricted worker.
+    excluded_asset_ids = load_asset_exclusions(env.get("IGP_EXCLUDED_ASSET_IDS_FILE"))
     clock = clock if clock is not None else SystemClock()
     conn = connect(Path(account_dir) / "immich-gphotos.db")
 
@@ -190,6 +194,10 @@ def build_account_services(
         str(settings_repo.get(IMMICH_URL_KEY) or ""),
         settings_repo.get(SETTINGS_KEY),
         global_settings,
+    )
+    settings = replace(
+        settings,
+        filters=replace(settings.filters, excluded_asset_ids=excluded_asset_ids),
     )
 
     api_key = settings_repo.get(IMMICH_KEY_KEY)

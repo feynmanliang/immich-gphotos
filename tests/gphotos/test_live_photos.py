@@ -19,6 +19,7 @@ def checksum(data: bytes) -> str:
 def response(data: bytes = b"", status: int = 200) -> requests.Response:
     result = requests.Response()
     result.status_code = status
+    result.url = live_photos.COMMIT_URL
     result._content = data
     result._content_consumed = True
     return result
@@ -29,6 +30,7 @@ def api():
     session = Mock()
     session.__enter__ = Mock(return_value=session)
     session.__exit__ = Mock(return_value=False)
+    session.adapters = {"https://": requests.adapters.HTTPAdapter()}
     session.post.return_value = response(
         encode_message(
             {"1": {"3": {"1": b"canonical-original"}}},
@@ -118,6 +120,7 @@ def test_existing_still_uses_video_led_reconciliation(api, tmp_path, monkeypatch
     assert decoded["1"]["3"] == hashlib.sha1(b"motion").digest()
     assert "24" not in decoded["1"]
     uploader.assert_called_once_with(api, motion, checksum(b"motion"))
+    api.find_remote_media_by_hash.assert_not_called()
 
 
 def test_source_mismatch_blocks_every_remote_write(api, tmp_path):

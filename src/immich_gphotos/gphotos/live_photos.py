@@ -16,7 +16,8 @@ from gpmc.api import Api, decode_message, encode_message
 
 from immich_gphotos.checksum import normalize_checksum
 from immich_gphotos.config import Quality
-from immich_gphotos.gphotos.protocol import CommitRejectedError, GPhotosError
+from immich_gphotos.gphotos.commits import single_commit_transport
+from immich_gphotos.gphotos.protocol import CommitRejectedError, GPhotosError, validate_lookup_result
 from immich_gphotos.models import ErrorClass
 
 COMMIT_URL = "https://photosdata-pa.googleapis.com/6439526531001121323/16538846908252377752"
@@ -108,15 +109,18 @@ def upload_live_photo(
 ) -> str:
     if quality == "saver":
         raise GPhotosError("Native Live Photo backup requires Original quality", ErrorClass.UNSUPPORTED_MEDIA)
+    existing_key = validate_lookup_result(existing_key)
     verify_source(still, checksum)
     verify_source(motion, motion_checksum)
     # An existing still supports video-led reconciliation even if the MOV also exists.
     # The reverse VideoOriginal direction, with no existing still, is not supported.
-    if not existing_key and api.find_remote_media_by_hash(base64.b64decode(motion_checksum)):
-        raise GPhotosError(
-            "A separate motion component exists in Google Photos; automatic pairing is not supported",
-            ErrorClass.UNSUPPORTED_MEDIA,
-        )
+    if existing_key is None:
+        motion_key = validate_lookup_result(api.find_remote_media_by_hash(base64.b64decode(motion_checksum)))
+        if motion_key is not None:
+            raise GPhotosError(
+                "A separate motion component exists in Google Photos; automatic pairing is not supported",
+                ErrorClass.UNSUPPORTED_MEDIA,
+            )
     photo_token = None if existing_key else _upload_component(api, still, checksum)
     video_token = _upload_component(api, motion, motion_checksum)
     source = motion if existing_key else still
@@ -149,9 +153,7 @@ def upload_live_photo(
         },
         COMMIT_TYPE,
     )
-    if before_commit is not None:
-        before_commit()
-    with api._new_session() as session:
+    with single_commit_transport(api, COMMIT_URL, before_commit), api._new_session() as session:
         response = session.post(
             COMMIT_URL,
             data=payload,

@@ -1,5 +1,6 @@
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl
@@ -23,10 +24,13 @@ import requests.exceptions
 from gpmc.exceptions import UploadRejectedError
 
 from immich_gphotos.config import Quality
-from immich_gphotos.gphotos.protocol import GPhotosError
+from immich_gphotos.gphotos.commits import single_commit_transport
+from immich_gphotos.gphotos.lookups import install_typed_lookup
+from immich_gphotos.gphotos.protocol import CommitRejectedError, GPhotosError, validate_lookup_result
 from immich_gphotos.models import ErrorClass
 
 ALBUM_BATCH = 500
+_ORDINARY_COMMIT_URL = "https://photosdata-pa.googleapis.com/6439526531001121323/16538846908252377752"
 
 _AUTH_MARKERS = (
     "401",
@@ -128,6 +132,91 @@ def classify_gpmc_error(exc: BaseException) -> ErrorClass:
     return ErrorClass.UNKNOWN
 
 
+@contextmanager
+def _checked_sdk_lookups(api: Any) -> Iterator[None]:  # noqa: ANN401 - SDK instance boundary
+    """Check the SDK's internal pre-upload lookup without changing global SDK state."""
+    name = "find_remote_media_by_hash"
+    original = getattr(api, name)
+    had_override = name in vars(api)
+    errors: list[Exception] = []
+
+    def checked(checksum: bytes) -> str | None:
+        try:
+            return validate_lookup_result(original(checksum))
+        except Exception as exc:  # SDK upload otherwise catches and hides this failure.
+            errors.append(exc)
+            raise
+
+    # The facade owns one SDK instance per calling thread. Its upload joins
+    # its internal worker before this context restores the original method.
+    setattr(api, name, checked)
+    try:
+        yield
+    finally:
+        if had_override:
+            setattr(api, name, original)
+        else:
+            delattr(api, name)
+    if errors:
+        raise errors[0]
+
+
+@contextmanager
+def _checked_sdk_commit(api: Any, before_commit: Callable[[], None] | None) -> Iterator[None]:  # noqa: ANN401 - SDK instance boundary
+    """Persist the worker's intent at the SDK's commit POST boundary.
+
+    The SDK catches worker exceptions and can return an empty mapping. Surface
+    the original failure after its worker joins, without retrying the commit.
+    An internal dedup hit never calls this hook.
+    """
+    name = "commit_upload"
+    original = getattr(api, name)
+    had_override = name in vars(api)
+    attempted = False
+    errors: list[Exception] = []
+
+    def checked(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401 - SDK signature
+        nonlocal attempted
+        try:
+            if attempted:
+                raise GPhotosError("SDK attempted more than one commit", ErrorClass.UNKNOWN)
+            attempted = True
+            try:
+                with single_commit_transport(api, _ORDINARY_COMMIT_URL, before_commit):
+                    return original(*args, **kwargs)
+            except requests.exceptions.HTTPError as exc:
+                response = exc.response
+                if (
+                    response is not None
+                    and response.url == _ORDINARY_COMMIT_URL
+                    and not response.history
+                    and response.status_code in (401, 403, 429)
+                ):
+                    error = (
+                        ErrorClass.RATE_LIMITED if response.status_code == 429 else ErrorClass.AUTH_INVALID
+                    )
+                    if "quota" in response.text.lower():
+                        error = ErrorClass.QUOTA_EXHAUSTED
+                    raise CommitRejectedError(
+                        f"Upload commit rejected (HTTP {response.status_code})", error
+                    ) from exc
+                raise
+        except Exception as exc:
+            errors.append(exc)
+            raise
+
+    setattr(api, name, checked)
+    try:
+        yield
+    finally:
+        if had_override:
+            setattr(api, name, original)
+        else:
+            delattr(api, name)
+    if errors:
+        raise errors[0]
+
+
 class GpmcClient:
     """gpmc-backed implementation.
 
@@ -167,6 +256,7 @@ class GpmcClient:
             existing = gpmc.Client(
                 auth_data=normalize_auth_data(self._auth_data), timeout=self._timeout, log_level="WARNING"
             )
+            install_typed_lookup(existing.api)
             self._local.client = existing
         return existing
 
@@ -224,25 +314,39 @@ class GpmcClient:
             raise GPhotosError(f"{action} failed: {exc}", classify_gpmc_error(exc)) from exc
 
     def exists(self, checksum: str) -> str | None:
-        return self._guard("hash lookup", lambda client: client.get_media_key_by_hash(checksum))
+        return self._guard(
+            "hash lookup", lambda client: validate_lookup_result(client.get_media_key_by_hash(checksum))
+        )
 
-    def upload(self, path: Path, *, checksum: str, filename: str) -> str:
+    def upload(
+        self,
+        path: Path,
+        *,
+        checksum: str,
+        filename: str,
+        before_commit: Callable[[], None] | None = None,
+    ) -> str:
         from immich_gphotos.gphotos.live_photos import verify_source
 
         self._guard("source verification", lambda _: verify_source(path, checksum))
-        result = self._guard(
-            "upload",
-            lambda client: client.upload(
-                target={path: {"hash": checksum, "filename": filename}},
-                use_quota=self._quality == "quota",
-                saver=self._quality == "saver",
-                show_progress=False,
-                threads=1,
-            ),
-        )
+
+        def perform_upload(client):  # noqa: ANN001, ANN202 - SDK boundary
+            with _checked_sdk_lookups(client.api), _checked_sdk_commit(client.api, before_commit):
+                return client.upload(
+                    target={path: {"hash": checksum, "filename": filename}},
+                    use_quota=self._quality == "quota",
+                    saver=self._quality == "saver",
+                    show_progress=False,
+                    threads=1,
+                )
+
+        result = self._guard("upload", perform_upload)
         if not result:
             raise GPhotosError("upload returned no media key", ErrorClass.UNKNOWN)
-        return next(iter(result.values()))
+        media_key = validate_lookup_result(next(iter(result.values())))
+        if media_key is None:
+            raise GPhotosError("upload returned no media key", ErrorClass.UNKNOWN)
+        return media_key
 
     def upload_live_photo(
         self,

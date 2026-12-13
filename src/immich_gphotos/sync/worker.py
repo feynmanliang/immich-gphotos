@@ -15,11 +15,20 @@ from immich_gphotos.config import Filters, RetryPolicy
 from immich_gphotos.gphotos.live_photos import verify_source
 from immich_gphotos.gphotos.protocol import CommitRejectedError, GooglePhotosClient, GPhotosError
 from immich_gphotos.immich.protocol import ImmichError
-from immich_gphotos.models import Asset, AssetState, ErrorClass, Outcome, StoredAsset
+from immich_gphotos.models import (
+    ASSET_EXCLUDED_REASON,
+    Asset,
+    AssetState,
+    CommitPhase,
+    ErrorClass,
+    Outcome,
+    PendingCommitSourceChangedError,
+    StoredAsset,
+)
 from immich_gphotos.store.assets import AssetRepo
 from immich_gphotos.sync.backoff import next_delay, should_quarantine
 from immich_gphotos.sync.bytes import ByteResolver, contains_motion
-from immich_gphotos.sync.eligibility import check_eligibility
+from immich_gphotos.sync.eligibility import check_eligibility, is_asset_excluded
 from immich_gphotos.sync.throttle import TokenBucket
 
 HALT_RETRY_DELAY = timedelta(minutes=10)
@@ -172,6 +181,11 @@ class Worker:
         retain_prepaid = False
         try:
             try:
+                if is_asset_excluded(asset, self._filters):
+                    self._assets.mark_ineligible(
+                        asset.immich_id, ASSET_EXCLUDED_REASON, expected_revision=stored.revision
+                    )
+                    return WorkerResult(AssetState.INELIGIBLE, reason=ASSET_EXCLUDED_REASON)
                 if self._verify_originals or asset.live_photo_video_id or asset.has_path_checksum:
                     self._assets.upsert_pending(self._resolver.refresh(asset), stored.priority)
                     current = self._assets.get(asset.immich_id)
@@ -209,6 +223,8 @@ class Worker:
                 retain_prepaid = result.deferred
                 return result
 
+            except PendingCommitSourceChangedError as exc:
+                return self._handle_failure(stored, ErrorClass.ASSET_UNAVAILABLE, str(exc))
             except GPhotosError as exc:
                 return self._handle_failure(stored, exc.error_class, str(exc))
             except OSError as exc:
@@ -248,6 +264,8 @@ class Worker:
             if remote_key is None and stored.commit_started_at:
                 remote_key = stored.media_key
             if remote_key:
+                if stored.media_key is None and not self._assets.record_existing_key(stored, remote_key):
+                    return WorkerResult(AssetState.PENDING, reason="source changed; newer version queued")
                 if self._verify_originals:
                     if resolved is None:
                         resolved = self._resolver.resolve(asset)
@@ -258,6 +276,11 @@ class Worker:
                     )
                 outcome = Outcome.UPLOADED if stored.commit_started_at else Outcome.ALREADY_PRESENT
                 return self._mark_synced(stored, remote_key, outcome)
+            if stored.commit_started_at:
+                raise GPhotosError(
+                    "Upload commit outcome is pending; waiting for the original to become available",
+                    ErrorClass.TRANSIENT,
+                )
             if stored.media_key:
                 raise GPhotosError(
                     "Previously backed-up Google item is missing or trashed; review required",
@@ -291,14 +314,35 @@ class Worker:
                     reason="deferred: bandwidth cap would block the loop too long",
                     deferred=True,
                 )
+            commit_attempted = False
+
+            def before_commit() -> None:
+                nonlocal commit_attempted
+                if not self._assets.mark_commit_started(stored, None, None):
+                    raise GPhotosError(
+                        "Source changed or another upload commit is in progress",
+                        ErrorClass.ASSET_UNAVAILABLE,
+                    )
+                commit_attempted = True
+
             # The shared gate bounds only Google uploads, never source downloads
             # or throttle waits, which must not stall other accounts' transfers.
-            with self._gate if self._gate is not None else nullcontext():
-                media_key = self._gphotos.upload(resolved.path, checksum=checksum, filename=asset.filename)
-            if self._verify_originals:
+            try:
+                with self._gate if self._gate is not None else nullcontext():
+                    media_key = self._gphotos.upload(
+                        resolved.path, checksum=checksum, filename=asset.filename, before_commit=before_commit
+                    )
+            except CommitRejectedError:
+                self._assets.clear_rejected_commit(stored)
+                raise
+            if commit_attempted:
                 self._assets.mark_uploaded(stored, media_key)
+            elif not self._assets.record_existing_key(stored, media_key):
+                return WorkerResult(AssetState.PENDING, reason="source changed; newer version queued")
+            if self._verify_originals:
                 self._gphotos.verify_original(media_key, checksum=checksum, size=resolved.path.stat().st_size)
-            return self._mark_synced(stored, media_key, Outcome.UPLOADED)
+            outcome = Outcome.UPLOADED if commit_attempted else Outcome.ALREADY_PRESENT
+            return self._mark_synced(stored, media_key, outcome)
 
     def _mark_synced(
         self,
@@ -348,6 +392,17 @@ class Worker:
                 "size": still_bytes.path.stat().st_size,
                 "motion_size": motion_bytes.path.stat().st_size,
             }
+            still_uploaded = False
+
+            def checkpoint_still(key: str, *, committed: bool) -> bool:
+                nonlocal stored, still_uploaded
+                self._gphotos.verify_original(key, checksum=checksum, size=verification["size"])
+                if committed:
+                    if not self._assets.finish_verified_still_commit(stored, key):
+                        return False
+                    still_uploaded = True
+                stored = replace(stored, media_key=key, commit_started_at=None, commit_phase=None)
+                return True
 
             def verify(key: str) -> bool:
                 if embedded:
@@ -356,15 +411,31 @@ class Worker:
                 return self._gphotos.verify_live_photo(key, **verification)
 
             key = self._gphotos.exists(checksum)
-            if key is None and stored.commit_started_at:
+            still_phases = {CommitPhase.ORIGINAL, CommitPhase.LIVE_PHOTO_STILL}
+            recorded_still = stored.commit_phase in still_phases and stored.media_key
+            if recorded_still or (key is None and stored.commit_started_at):
                 key = stored.media_key
             if key is None and stored.media_key:
                 raise GPhotosError(
                     "Previously backed-up Google item is missing or trashed; review required",
                     ErrorClass.ASSET_UNAVAILABLE,
                 )
+            if key and stored.media_key is None and not self._assets.record_existing_key(stored, key):
+                return WorkerResult(AssetState.PENDING, reason="source changed; newer version queued")
+            if stored.commit_phase in still_phases:
+                if not key:
+                    raise GPhotosError(
+                        "Live Photo still commit outcome is pending; waiting for its original",
+                        ErrorClass.TRANSIENT,
+                    )
+                if not checkpoint_still(key, committed=True):
+                    return WorkerResult(AssetState.PENDING, reason="source changed; newer version queued")
             if key and verify(key):
-                outcome = Outcome.UPLOADED if stored.commit_started_at else Outcome.ALREADY_PRESENT
+                outcome = (
+                    Outcome.UPLOADED
+                    if stored.commit_started_at or still_uploaded
+                    else Outcome.ALREADY_PRESENT
+                )
                 return self._mark_synced(stored, key, outcome, motion_checksum=motion_checksum)
             if stored.commit_started_at:
                 raise GPhotosError(
@@ -387,28 +458,56 @@ class Worker:
                 )
                 return WorkerResult(AssetState.PENDING, reason="deferred: bandwidth cap", deferred=True)
 
+            commit_attempted = False
+            still_commit_attempted = False
+
+            def before_still_commit() -> None:
+                nonlocal still_commit_attempted
+                if not self._assets.mark_commit_started(
+                    stored, motion_checksum, None, phase=CommitPhase.LIVE_PHOTO_STILL
+                ):
+                    raise GPhotosError(
+                        "Source changed or another Live Photo still commit is in progress",
+                        ErrorClass.ASSET_UNAVAILABLE,
+                    )
+                still_commit_attempted = True
+
             def before_commit() -> None:
+                nonlocal commit_attempted
                 if not self._assets.mark_commit_started(stored, motion_checksum, key):
                     raise GPhotosError(
                         "Source changed or another Live Photo commit is in progress",
                         ErrorClass.ASSET_UNAVAILABLE,
                     )
+                commit_attempted = True
 
             try:
                 with self._gate if self._gate is not None else nullcontext():
                     if not embedded and key is None and self._gphotos.exists(motion_checksum):
                         # A standalone movie needs a still destination for the native commit.
-                        # Keep this stage outside the native commit checkpoint so a restart
-                        # can discover the new still and finish pairing it.
+                        # Its own durable phase must survive a lost reply or delayed lookup.
                         key = self._gphotos.upload(
-                            still_bytes.path, checksum=checksum, filename=asset.filename
+                            still_bytes.path,
+                            checksum=checksum,
+                            filename=asset.filename,
+                            before_commit=before_still_commit,
                         )
-                        self._gphotos.verify_original(key, checksum=checksum, size=verification["size"])
+                        if still_commit_attempted:
+                            self._assets.mark_uploaded(stored, key)
+                        elif not self._assets.record_existing_key(stored, key):
+                            return WorkerResult(
+                                AssetState.PENDING, reason="source changed; newer version queued"
+                            )
+                        if not checkpoint_still(key, committed=still_commit_attempted):
+                            return WorkerResult(
+                                AssetState.PENDING, reason="source changed; newer version queued"
+                            )
                     if embedded:
                         key = self._gphotos.upload(
                             still_bytes.path,
                             checksum=checksum,
                             filename=asset.filename,
+                            before_commit=before_commit,
                         )
                     else:
                         key = self._gphotos.upload_live_photo(
@@ -424,10 +523,14 @@ class Worker:
             except CommitRejectedError:
                 self._assets.clear_rejected_commit(stored)
                 raise
-            self._assets.mark_uploaded(stored, key)
+            if commit_attempted:
+                self._assets.mark_uploaded(stored, key)
+            elif not self._assets.record_existing_key(stored, key):
+                return WorkerResult(AssetState.PENDING, reason="source changed; newer version queued")
             if not verify(key):
                 raise GPhotosError("Live Photo original downloads are not ready yet", ErrorClass.TRANSIENT)
-            return self._mark_synced(stored, key, Outcome.UPLOADED, motion_checksum=motion_checksum)
+            outcome = Outcome.UPLOADED if commit_attempted or still_uploaded else Outcome.ALREADY_PRESENT
+            return self._mark_synced(stored, key, outcome, motion_checksum=motion_checksum)
 
     def _throttle_upload(self, immich_id: str, path: Path, *additional: Path) -> float | None:
         """Make the caller wait its share of the configured upload bandwidth cap,

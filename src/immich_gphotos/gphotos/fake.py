@@ -36,11 +36,20 @@ class FakeGooglePhotosClient:
         self._check_method_failure("exists")
         return self.present.get(checksum)
 
-    def upload(self, path: Path, *, checksum: str, filename: str) -> str:
+    def upload(
+        self,
+        path: Path,
+        *,
+        checksum: str,
+        filename: str,
+        before_commit: Callable[[], None] | None = None,
+    ) -> str:
         self._check_method_failure("upload")
         if checksum in self.fail_on:
             raise self.fail_on[checksum]
         self.uploads.append((checksum, filename))
+        if before_commit is not None:
+            before_commit()
         key = self._key()
         self.present[checksum] = key
         return key

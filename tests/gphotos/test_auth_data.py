@@ -9,6 +9,7 @@ sends the user back to their phone to re-extract a credential that was never
 the problem.
 """
 
+from types import SimpleNamespace
 from urllib.parse import parse_qsl
 
 import pytest
@@ -74,7 +75,7 @@ def test_the_client_hands_gpmc_the_normalized_credential(monkeypatch):
 
     def capture(auth_data, **_kwargs):
         seen["auth_data"] = auth_data
-        return object()
+        return SimpleNamespace(api=SimpleNamespace())
 
     monkeypatch.setattr("gpmc.Client", capture)
     assert GpmcClient(auth_data=WITHOUT_FOREGROUND)._client is not None

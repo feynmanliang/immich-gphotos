@@ -61,6 +61,244 @@ def claim(assets):
     return next(item for item in assets.claim_next(limit=20) if item.asset.immich_id == "still")
 
 
+def change_generated_pairing(assets, immich, remote, parent, motion, scenario):
+    if scenario in {"ordinary_late_pairing", "missing_still_link_removed"}:
+        link = "motion" if scenario == "ordinary_late_pairing" else None
+        parent = replace(parent, live_photo_video_id=link, immich_updated_at="2026-01-01T12:01:00Z")
+        immich.assets[0] = parent
+        assets.upsert_pending(parent, Priority.WEBHOOK)
+    elif scenario == "missing_still_link_replaced_same_bytes":
+        replacement = replace(motion, immich_id="replacement-motion")
+        parent = replace(
+            parent, live_photo_video_id=replacement.immich_id, immich_updated_at="2026-01-01T12:01:00Z"
+        )
+        immich.assets = [parent, replacement]
+        immich.contents[replacement.immich_id] = b"motion"
+        assets.upsert_pending(parent, Priority.WEBHOOK)
+    else:
+        replacement = replace(
+            motion,
+            checksum=digest(b"changed-motion"),
+            size_bytes=14,
+            immich_updated_at="2026-01-01T12:01:00Z",
+        )
+        immich.assets[1] = replacement
+        immich.contents[replacement.immich_id] = b"changed-motion"
+        remote.present[replacement.checksum] = "generated-new-existing-motion"
+        assets.upsert_pending(replacement, Priority.WEBHOOK)
+
+
+def process_after_source_refresh(worker, assets, clock):
+    for _ in range(3):
+        clock.advance(timedelta(minutes=30))
+        result = worker.process(claim(assets))
+        if "source changed" not in (result.reason or ""):
+            return result
+    raise AssertionError("Generated metadata did not settle")
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "ordinary_late_pairing",
+        "missing_still_motion_replaced",
+        "missing_still_link_replaced_same_bytes",
+        "missing_still_link_removed",
+    ],
+)
+@pytest.mark.parametrize("known_key", [False, True])
+@pytest.mark.parametrize("reopen", [False, True])
+def test_pairing_change_preserves_uncertain_still_and_recovers_without_reupload(
+    rig,
+    tmp_path,
+    scenario,
+    known_key,
+    reopen,
+):
+    worker, assets, immich, remote, clock, parent, motion = rig
+    worker._verify_originals = True
+    if scenario == "ordinary_late_pairing":
+        parent = replace(parent, live_photo_video_id=None)
+        immich.assets[0] = parent
+        assets.upsert_pending(parent, Priority.WEBHOOK)
+    else:
+        remote.present[motion.checksum] = "generated-existing-motion"
+    original_upload = remote.upload
+    if known_key:
+        remote.fail_methods["verify_original"] = GPhotosError("Generated verification unavailable")
+    else:
+
+        def lost_reply(*args, **kwargs):
+            original_upload(*args, **kwargs)
+            raise GPhotosError("Generated lost accepted reply")
+
+        remote.upload = lost_reply
+    first = worker.process(claim(assets))
+    assert first.state is AssetState.PENDING
+    prior = assets.get("still")
+    original_key = remote.present[parent.checksum]
+    assert prior.commit_started_at is not None and bool(prior.media_key) == known_key
+    assert len(remote.uploads) == 1 and not remote.live_uploads
+    remote.upload = original_upload
+    remote.fail_methods.clear()
+    exists = remote.exists
+    remote.exists = lambda checksum: None if checksum == parent.checksum else exists(checksum)
+    change_generated_pairing(assets, immich, remote, parent, motion, scenario)
+    assert assets.get("still").commit_started_at == prior.commit_started_at
+    if reopen:
+        assets._conn.close()
+        assets = AssetRepo(connect(tmp_path / "state.db"), clock)
+        worker._assets = assets
+    if not known_key:
+        waiting = process_after_source_refresh(worker, assets, clock)
+        assert waiting.state is AssetState.PENDING
+        assert assets.get("still").commit_started_at == prior.commit_started_at
+        assert len(remote.uploads) == 1 and not remote.live_uploads
+        remote.exists = exists
+    result = process_after_source_refresh(worker, assets, clock)
+    assert result.state is AssetState.SYNCED
+    assert result.media_key == original_key
+    assert len(remote.uploads) == 1
+    assert len(remote.live_uploads) == (0 if scenario == "missing_still_link_removed" else 1)
+    assert remote._next_key == 1 and assets.get("still").commit_started_at is None
+    assert remote.trashed == []
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize(
+    "scenario",
+    ["missing_still_motion_replaced", "missing_still_link_replaced_same_bytes"],
+)
+def test_native_intent_keeps_its_motion_identity_across_source_changes(rig, legacy, scenario):
+    worker, assets, immich, remote, clock, parent, motion = rig
+    original_upload = remote.upload_live_photo
+
+    def lost_reply(*args, **kwargs):
+        original_upload(*args, **kwargs)
+        raise GPhotosError("Generated lost native reply")
+
+    remote.upload_live_photo = lost_reply
+    assert worker.process(claim(assets)).state is AssetState.PENDING
+    if legacy:
+        assets._conn.execute("UPDATE asset SET commit_phase=NULL WHERE immich_id='still'")
+    prior = assets.get("still")
+    remote.upload_live_photo = original_upload
+    exists = remote.exists
+    remote.exists = lambda checksum: None if checksum == parent.checksum else exists(checksum)
+    change_generated_pairing(assets, immich, remote, parent, motion, scenario)
+    waiting = process_after_source_refresh(worker, assets, clock)
+    assert waiting.state is AssetState.PENDING
+    after = assets.get("still")
+    assert after.commit_started_at == prior.commit_started_at
+    assert after.commit_phase == prior.commit_phase and after.motion_checksum == motion.checksum
+    assert not remote.uploads and len(remote.live_uploads) == 1
+    if scenario == "missing_still_motion_replaced":
+        assert "Motion changed" in waiting.reason
+        restored = replace(motion, immich_updated_at="2026-01-01T12:02:00Z")
+        immich.assets[1] = restored
+        immich.contents[restored.immich_id] = b"motion"
+        assets.upsert_pending(restored, Priority.WEBHOOK)
+    remote.exists = exists
+    recovered = process_after_source_refresh(worker, assets, clock)
+    assert recovered.state is AssetState.SYNCED
+    assert not remote.uploads and len(remote.live_uploads) == 1 and remote._next_key == 1
+
+
+@pytest.mark.parametrize("original_phase", [False, True])
+def test_changed_still_bytes_can_progress_as_new_content_after_an_uncertain_old_version(rig, original_phase):
+    worker, assets, immich, remote, clock, parent, motion = rig
+    if original_phase:
+        parent = replace(parent, live_photo_video_id=None)
+        immich.assets[0] = parent
+        assets.upsert_pending(parent, Priority.WEBHOOK)
+    method = "upload" if original_phase else "upload_live_photo"
+    original_upload = getattr(remote, method)
+
+    def lost_reply(*args, **kwargs):
+        original_upload(*args, **kwargs)
+        raise GPhotosError("Generated lost old-version reply")
+
+    setattr(remote, method, lost_reply)
+    assert worker.process(claim(assets)).state is AssetState.PENDING
+    setattr(remote, method, original_upload)
+    replacement = replace(
+        parent, checksum=digest(b"new-still"), size_bytes=9, immich_updated_at="2026-01-01T12:01:00Z"
+    )
+    immich.assets[0] = replacement
+    immich.contents[replacement.immich_id] = b"new-still"
+    assets.upsert_pending(replacement, Priority.WEBHOOK)
+    assert assets.get("still").commit_started_at is None
+    result = process_after_source_refresh(worker, assets, clock)
+    assert result.state is AssetState.SYNCED and remote._next_key == 2
+    assert parent.checksum in remote.present and replacement.checksum in remote.present
+
+
+def test_motion_only_checkpoint_write_failure_preserves_intent_and_recovers(rig, tmp_path):
+    worker, assets, _, remote, clock, parent, motion = rig
+    remote.present[motion.checksum] = "standalone-motion"
+    require_existing_still_for_separate_motion(remote)
+    assets._conn.execute(
+        "CREATE TRIGGER generated_checkpoint_fault BEFORE UPDATE OF commit_started_at ON asset "
+        "WHEN OLD.commit_phase='live_photo_still' AND NEW.commit_started_at IS NULL "
+        "BEGIN SELECT RAISE(ABORT,'generated checkpoint failure'); END"
+    )
+    result = worker.process(claim(assets))
+    assert result.state is AssetState.PENDING
+    interrupted = assets.get("still")
+    assert interrupted.commit_phase == "live_photo_still" and interrupted.commit_started_at is not None
+    assert interrupted.media_key == remote.present[parent.checksum]
+    assert len(remote.uploads) == 1 and remote.live_uploads == []
+    assert assets._conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+    assets._conn.execute("DROP TRIGGER generated_checkpoint_fault")
+    assets._conn.close()
+    restarted = AssetRepo(connect(tmp_path / "state.db"), clock)
+    worker._assets = restarted
+    lookup = remote.exists
+    remote.exists = lambda checksum: None if checksum == parent.checksum else lookup(checksum)
+    clock.advance(timedelta(minutes=30))
+    result = worker.process(claim(restarted))
+    assert result.state is AssetState.SYNCED
+    assert len(remote.uploads) == 1 and len(remote.live_uploads) == 1
+    assert remote.present[motion.checksum] == "standalone-motion"
+    assert restarted.get("still").commit_started_at is None
+
+
+def test_legacy_native_intent_never_becomes_a_new_still_commit(rig):
+    worker, assets, _, remote, _, _, motion = rig
+    remote.present[motion.checksum] = "standalone-motion"
+    stored = claim(assets)
+    assert assets.mark_commit_started(stored, motion.checksum, None)
+    assets._conn.execute("UPDATE asset SET commit_phase=NULL WHERE immich_id='still'")
+    legacy = assets.get("still")
+    result = worker.process(legacy)
+    assert result.state is AssetState.PENDING
+    assert remote.uploads == [] and remote.live_uploads == []
+    assert assets.get("still").commit_started_at == legacy.commit_started_at
+
+
+def test_definitive_still_rejection_can_retry_without_erasing_an_accepted_commit(rig):
+    worker, assets, _, remote, clock, _, motion = rig
+    remote.present[motion.checksum] = "standalone-motion"
+    upload = remote.upload
+
+    def rejected(*args, before_commit=None, **kwargs):
+        assert before_commit is not None
+        before_commit()
+        raise CommitRejectedError("Generated definite rate rejection", ErrorClass.RATE_LIMITED)
+
+    remote.upload = rejected
+    result = worker.process(claim(assets))
+    assert result.state is AssetState.PENDING
+    assert remote.uploads == [] and remote.live_uploads == []
+    assert assets.get("still").commit_started_at is None
+    assert assets.get("still").commit_phase is None
+    remote.upload = upload
+    clock.advance(timedelta(minutes=30))
+    result = worker.process(claim(assets))
+    assert result.state is AssetState.SYNCED
+    assert len(remote.uploads) == 1 and len(remote.live_uploads) == 1
+
+
 def test_native_pair_is_one_upload_and_both_scratch_files_are_released(rig, tmp_path):
     worker, assets, immich, remote, _, parent, motion = rig
     result = worker.process(claim(assets))
@@ -353,13 +591,18 @@ def test_motion_only_partial_work_recovers_after_restart_without_reupload(rig, t
     assert remote.uploads == [(parent.checksum, parent.filename)]
     if failure_phase == "native_reply":
         assert assets.get("still").commit_started_at is not None
+        assert assets.get("still").commit_phase == "live_photo"
         assert assets.get("still").media_key == photo_key
         # The recorded destination must recover a committed pair even when the
         # checksum lookup temporarily misses it after restart.
         del remote.present[parent.checksum]
     else:
-        assert assets.get("still").commit_started_at is None
+        assert assets.get("still").commit_started_at is not None
+        assert assets.get("still").commit_phase == "live_photo_still"
         assert remote.live_uploads == []
+        if failure_phase == "still_verification":
+            lookup = remote.exists
+            remote.exists = lambda checksum: None if checksum == parent.checksum else lookup(checksum)
 
     remote.upload = upload_still
     remote.upload_live_photo = upload_native
@@ -371,6 +614,7 @@ def test_motion_only_partial_work_recovers_after_restart_without_reupload(rig, t
     assert recovered.state is AssetState.SYNCED
     assert recovered.media_key == photo_key
     assert restarted.get("still").verified_at is not None
+    assert restarted.get("still").commit_phase is None
     assert len(remote.uploads) == len(remote.live_uploads) == 1
     assert remote.present[motion.checksum] == "original-video"
     assert remote.trashed == []
@@ -392,3 +636,35 @@ def test_motion_only_repair_meters_both_components_before_creating_the_still(rig
     assert worker.process(claim(assets)).state is AssetState.SYNCED
     bandwidth.take.assert_called_once_with(parent.size_bytes + motion.size_bytes)
     assert len(remote.uploads) == len(remote.live_uploads) == 1
+
+
+def test_motion_only_lost_still_reply_waits_through_a_negative_lookup_after_restart(rig, tmp_path):
+    worker, assets, _, remote, clock, parent, motion = rig
+    remote.present[motion.checksum] = "original-video"
+    require_existing_still_for_separate_motion(remote)
+    upload = remote.upload
+    lookup = remote.exists
+
+    def lost_reply(*args, **kwargs):
+        upload(*args, **kwargs)
+        raise GPhotosError("Generated lost still response", ErrorClass.TRANSIENT)
+
+    remote.upload = lost_reply
+    assert worker.process(claim(assets)).state is AssetState.PENDING
+    first = assets.get("still")
+    assets._conn.close()
+    remote.upload = upload
+    remote.exists = lambda checksum: None if checksum == parent.checksum else lookup(checksum)
+    clock.advance(timedelta(hours=1))
+    reopened = AssetRepo(connect(tmp_path / "state.db"), clock)
+    replacement = Worker(reopened, remote, worker._resolver, Filters(), RetryPolicy(jitter=0), clock)
+    held = replacement.process(claim(reopened))
+    assert len(remote.uploads) == 1 and remote.live_uploads == []
+    assert held.state is AssetState.PENDING and first.commit_started_at is not None
+    assert first.commit_phase == "live_photo_still" and reopened.get("still").commit_started_at is not None
+    remote.exists = lookup
+    clock.advance(timedelta(hours=1))
+    recovered = replacement.process(claim(reopened))
+    assert recovered.state is AssetState.SYNCED
+    assert len(remote.uploads) == len(remote.live_uploads) == 1
+    assert remote.present[motion.checksum] == "original-video" and remote.trashed == []

@@ -15,9 +15,31 @@ class CommitRejectedError(GPhotosError):
     """Google explicitly rejected the commit, so retrying cannot duplicate it."""
 
 
+def validate_lookup_result(media_key: object) -> str | None:
+    """Only an explicit absence result may permit an upload."""
+    if media_key is None:
+        return None
+    # The SDK's untyped protobuf decoder can return falsey malformed values.
+    # Never let those become a missing-item decision in either upload path.
+    if (
+        not isinstance(media_key, str)
+        or not media_key
+        or any(character.isspace() or not character.isprintable() for character in media_key)
+    ):
+        raise GPhotosError("hash lookup returned an invalid media key; upload skipped", ErrorClass.UNKNOWN)
+    return media_key
+
+
 class GooglePhotosClient(Protocol):
     def exists(self, checksum: str) -> str | None: ...
-    def upload(self, path: Path, *, checksum: str, filename: str) -> str: ...
+    def upload(
+        self,
+        path: Path,
+        *,
+        checksum: str,
+        filename: str,
+        before_commit: Callable[[], None] | None = None,
+    ) -> str: ...
     def verify_original(self, media_key: str, *, checksum: str, size: int) -> None: ...
     def upload_live_photo(
         self,

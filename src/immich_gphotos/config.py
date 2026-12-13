@@ -1,6 +1,9 @@
+import json
 from dataclasses import dataclass, field
 from datetime import time, timedelta
+from pathlib import Path
 from typing import Literal
+from uuid import UUID
 
 Quality = Literal["original", "saver", "quota"]
 
@@ -40,6 +43,40 @@ class Filters:
     include_archived: bool = True
     excluded_tags: frozenset[str] = frozenset()
     album_allowlist: frozenset[str] | None = None
+    excluded_asset_ids: frozenset[str] = frozenset()
+
+
+MAX_EXCLUSION_FILE_BYTES = 1024 * 1024
+
+
+def load_asset_exclusions(path: str | None) -> frozenset[str]:
+    """Load an optional JSON array of Immich UUIDs; configured errors fail closed."""
+    if path is None:
+        return frozenset()
+    if not path:
+        raise ValueError("IGP_EXCLUDED_ASSET_IDS_FILE must name a file")
+    with Path(path).open("rb") as stream:
+        raw = stream.read(MAX_EXCLUSION_FILE_BYTES + 1)
+    if len(raw) > MAX_EXCLUSION_FILE_BYTES:
+        raise ValueError("asset exclusion file exceeds 1 MiB")
+    try:
+        values = json.loads(raw)
+    except ValueError:
+        raise ValueError("asset exclusion file must contain a JSON array of UUID strings") from None
+    if not isinstance(values, list):
+        raise ValueError("asset exclusion file must contain a JSON array of UUID strings")
+    result: set[str] = set()
+    for value in values:
+        if not isinstance(value, str):
+            raise ValueError("asset exclusion file contains an invalid asset ID")
+        try:
+            normalized = str(UUID(value))
+        except ValueError:
+            raise ValueError("asset exclusion file contains an invalid asset ID") from None
+        if len(value) != 36 or value.lower() != normalized:
+            raise ValueError("asset exclusion file contains an invalid asset ID")
+        result.add(normalized)
+    return frozenset(result)
 
 
 @dataclass(frozen=True)
