@@ -203,6 +203,10 @@ def _verify_download(url: str, checksum: str, size: int, timeout: int) -> None:
         raise GPhotosError("Google's original differs from Immich", ErrorClass.UNSUPPORTED_MEDIA)
 
 
+class PrepareDownloadNotFound(GPhotosError):
+    """Only the initial prepare-download RPC returned a direct HTTP 404."""
+
+
 def _original_data(api: Api, media_key: str) -> dict:
     # Keep gpmc's original-download mask, adding trash metadata to the same request.
     body = {
@@ -223,7 +227,12 @@ def _original_data(api: Api, media_key: str) -> dict:
             timeout=api.timeout,
         )
         if response.status_code in (404, 410):
-            raise GPhotosError(
+            error = (
+                PrepareDownloadNotFound
+                if response.status_code == 404 and not response.history
+                else GPhotosError
+            )
+            raise error(
                 "Google original is unavailable (missing, processing or in trash)",
                 ErrorClass.ASSET_UNAVAILABLE,
             )

@@ -278,3 +278,14 @@ def test_missing_or_trashed_original_is_an_explicit_coverage_gap(api):
     with pytest.raises(GPhotosError, match="unavailable") as error:
         live_photos._original_data(api, "missing-or-trashed")
     assert error.value.error_class is ErrorClass.ASSET_UNAVAILABLE
+
+
+@pytest.mark.parametrize("status,redirect", [(404, False), (404, True), (410, False)])
+def test_only_direct_prepare_404_can_use_export_evidence(api, status, redirect):
+    unavailable = response(status=status)
+    if redirect:
+        unavailable.history = [response(status=302)]
+    api._new_session.return_value.post.return_value = unavailable
+    with pytest.raises(GPhotosError) as err:
+        live_photos.verify_original(api, "key", checksum=checksum(b"original"), size=8)
+    assert isinstance(err.value, live_photos.PrepareDownloadNotFound) == (status == 404 and not redirect)

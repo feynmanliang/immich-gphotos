@@ -60,3 +60,46 @@ and unresolved legacy work before resuming an interrupted older installation.
 With original verification enabled, a successful receipt still requires the
 downloaded original bytes to match. Receipt counts describe the sync work and
 are not an exact count of newly created canonical Google Photos entries.
+
+## Unsupported original videos
+
+For a standalone video that Google already lists under
+[Unsupported videos](https://photos.google.com/unsupportedvideos), an operator
+can compare its original Takeout member directly with the current Immich
+original. Use the owner's trusted, unmodified export. Check the member's title
+against its supplemental JSON sidecar and confirm the item is still present
+outside Trash. Takeout evidence establishes original byte recovery, not current
+playback. A 404 alone cannot establish that Google retained anything.
+
+Run the following under the service account with the correct account database,
+a private extracted video and its matching sidecar. Keep these paths and the
+input stream private. The first run is read-only.
+
+```sh
+set -o pipefail
+{ jq -ce . "$sidecar" && cat "$video"; } |
+  python -m immich_gphotos.takeout "$database" "$asset_id"
+```
+
+After checking the dry run, repeat with `--apply` appended to the command.
+Reopen the database and repeat with `--check` for an independent read-only
+verification. An interrupted or ambiguous operation can be checked before
+repeating. Each run consumes one compact JSON line followed by the exact
+original bytes. The command never uploads or modifies a Google or Immich item.
+
+The command requires an unclaimed failed video with an unavailable original,
+a live Google lookup matching the Takeout URL and any saved receipt, and a
+direct 404 from Google's download preparation call. It compares the entire
+export with a fresh, owner-checked source download and verifies size and
+content checksum. It refuses uncertain commits and linked motion assets.
+Applying stores an `already_present` receipt and separate proof in the account's
+`takeout_video` table in the same transaction. The proof preserves the source
+revision, media ID, checksum, size, SHA-256 and verification time. Back up
+the database including this table and retain the export.
+
+A full audit still performs the online lookup and download check first.
+Only another direct 404 during download preparation can use prior proof,
+and only when the source revision, Google ID and original bytes still match.
+A missing lookup, explicit Trash result, changed source, 410, transport error
+or download mismatch cannot use this fallback. Older workers continue to
+protect a known Google ID from re-upload but may fail verification again.

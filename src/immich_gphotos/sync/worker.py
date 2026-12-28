@@ -12,7 +12,7 @@ from typing import Any
 from immich_gphotos.checksum import normalize_checksum
 from immich_gphotos.clock import Clock
 from immich_gphotos.config import Filters, RetryPolicy
-from immich_gphotos.gphotos.live_photos import verify_source
+from immich_gphotos.gphotos.live_photos import PrepareDownloadNotFound, verify_source
 from immich_gphotos.gphotos.protocol import CommitRejectedError, GooglePhotosClient, GPhotosError
 from immich_gphotos.immich.protocol import ImmichError
 from immich_gphotos.models import (
@@ -271,9 +271,16 @@ class Worker:
                         resolved = self._resolver.resolve(asset)
                         cleanup.callback(self._resolver.release, resolved)
                         verify_source(resolved.path, checksum)
-                    self._gphotos.verify_original(
-                        remote_key, checksum=checksum, size=resolved.path.stat().st_size
-                    )
+                    size = resolved.path.stat().st_size
+                    try:
+                        self._gphotos.verify_original(remote_key, checksum=checksum, size=size)
+                    except PrepareDownloadNotFound:
+                        expected = self._assets.takeout_video_digest(stored, remote_key)
+                        if not expected or size != asset.size_bytes:
+                            raise
+                        with resolved.path.open("rb") as source:
+                            if hashlib.file_digest(source, "sha256").hexdigest() != expected:
+                                raise
                 outcome = Outcome.UPLOADED if stored.commit_started_at else Outcome.ALREADY_PRESENT
                 return self._mark_synced(stored, remote_key, outcome)
             if stored.commit_started_at:

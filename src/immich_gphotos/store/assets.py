@@ -397,6 +397,30 @@ class AssetRepo:
                 if previous < 2:
                     self._conn.execute(f"PRAGMA synchronous={previous}")
 
+    def takeout_video_digest(self, stored: StoredAsset, key: str) -> str | None:
+        """Only an explicit Takeout verification creates this optional evidence table."""
+        asset = stored.asset
+        if (
+            asset.type != "VIDEO"
+            or stored.media_key != key
+            or stored.commit_started_at
+            or stored.commit_phase
+            or asset.live_photo_video_id
+            or self.is_live_photo_motion(asset.immich_id)
+        ):
+            return None
+        with self._conn.lock:
+            if not self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='takeout_video'"
+            ).fetchone():
+                return None
+            proof = self._conn.execute(
+                "SELECT sha256 FROM takeout_video WHERE immich_id=? AND revision=? "
+                "AND media_key=? AND checksum=? AND size_bytes=?",
+                (asset.immich_id, stored.revision, key, stored.google_checksum, asset.size_bytes),
+            ).fetchone()
+            return proof[0] if proof else None
+
     def record_existing_key(self, stored: StoredAsset, media_key: str) -> bool:
         """Retain a presence witness if verification fails, without inventing a commit.
 
